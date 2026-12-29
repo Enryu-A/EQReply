@@ -1,0 +1,16 @@
+from PySide6.QtCore import Qt,QPoint
+from PySide6.QtGui import QImage,QPainter,QColor,QPolygon
+img=QImage(256,256,QImage.Format_ARGB32)
+img.fill(Qt.transparent)
+p=QPainter(img)
+p.setRenderHint(QPainter.Antialiasing)
+p.setPen(Qt.NoPen)
+p.setBrush(QColor('#07c160'))
+p.drawRoundedRect(4,4,248,248,66,66)
+p.setBrush(QColor('#ffffff'))
+p.drawRoundedRect(39,52,178,133,48,48)
+p.drawPolygon(QPolygon([QPoint(75,162),QPoint(71,212),QPoint(138,166)]))
+p.setBrush(QColor('#07c160'))
+for x in [87,128,169]:p.drawEllipse(QPoint(x,119),12,12)
+p.end()
+assert img.save('docs/icon.ico')

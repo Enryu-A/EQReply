@@ -1,0 +1,42 @@
+__pycache__/
+*.pyc
+.venv/
+venv/
+.idea/
+.vscode/
+.DS_Store
+
+# 每个人自己的关系设置，不进仓库（.gitignore 里 # 只能整行注释，写在模式后面会变成模式的一部分）
+config.json
+# 本机聊天存档/运行数据：绝不进仓库（不同步到远端）
+data/
+archive/
+*.log
+.env
+*.key
+# 根目录下的临时截图（docs/ 里的照常提交）
+/*.png
+wechat_probe.png
+
+# PyInstaller 产物（jev.spec 是源文件，照常提交）
+build/
+dist/
+*.spec.bak
+
+# Local-only runtime, builds and private samples
+/build-*/
+/dist-*/
+config.json.*
+.env.*
+*.pem
+*.key
+*.log
+*.exe
+*.lnk
+*.sqlite*
+*.db
+*.jsonl
+!docs/persona-eval-sample.jsonl
+/persona*.txt
+/backup/
+/preview-shots/

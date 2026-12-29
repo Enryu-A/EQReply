@@ -1,0 +1,203 @@
+# -*- coding: utf-8 -*-
+"""「查看聊天存档」只读窗口：按会话看 OCR 存档、长期记忆摘要，支持本地文字搜索。
+
+只读 data/archive/ 里的内容，不碰微信、不调模型、不发消息。
+"""
+from __future__ import annotations
+
+from PySide6.QtCore import Qt
+from PySide6.QtGui import QFont
+from PySide6.QtWidgets import (
+    QComboBox, QDialog, QHBoxLayout, QLabel, QLineEdit, QPlainTextEdit,
+    QPushButton, QVBoxLayout, QWidget,
+)
+
+_INK = "#223329"
+_MUTED = "#7a8c82"
+_LINE = "#dbe4de"
+_GREEN = "#2f8f62"
+
+
+def _speaker(m: dict) -> str:
+    if m.get("who") == "her":
+        return m.get("name") or "对方"
+    return "我"
+
+
+def format_message(m: dict) -> str:
+    when = str(m.get("observed_at") or "")[:16]
+    source = m.get("time_source")
+    if source == "timeline_approx":
+        when = "~" + when  # 附近没有时间线，按相邻时间近似
+    elif source != "timeline":
+        when = when + "（录入）"  # 旧存档/没赶时间线：这是应用看到它的时间，不是聊天时间
+    prefix = f"[{when}] " if when else ""
+    return f"{prefix}{_speaker(m)}: {m.get('text', '')}"
+
+
+class ArchiveWindow(QDialog):
+    def __init__(self, store, parent=None):
+        super().__init__(parent)
+        self.store = store
+        self._data = None
+        self.setWindowTitle("聊天存档 · JevChat")
+        self.resize(600, 640)
+        self.setMinimumSize(420, 420)
+        self.setStyleSheet(
+            f"QDialog {{ background: #f3f6f4; }}"
+            f"QLabel {{ color: {_INK}; }}"
+            f"QComboBox, QLineEdit {{ background: #ffffff; border: 1px solid {_LINE};"
+            " border-radius: 8px; padding: 6px 8px; color: #223329; }"
+            f"QComboBox:focus, QLineEdit:focus {{ border: 1px solid {_GREEN}; }}"
+            f"QPlainTextEdit {{ background: #ffffff; border: 1px solid {_LINE};"
+            " border-radius: 10px; padding: 8px; color: #223329; }"
+            f"QPushButton {{ background: #ffffff; border: 1px solid {_LINE};"
+            " border-radius: 8px; padding: 6px 14px; color: #223329; }"
+            f"QPushButton:hover {{ border: 1px solid {_GREEN}; }}"
+            f"QPushButton#primary {{ background: {_GREEN}; border: 1px solid {_GREEN}; color: #ffffff; }}"
+        )
+        root = QVBoxLayout(self)
+        root.setContentsMargins(16, 14, 16, 14)
+        root.setSpacing(8)
+
+        title = QLabel("聊天存档")
+        f = QFont()
+        f.setPointSize(15)
+        f.setBold(True)
+        title.setFont(f)
+        root.addWidget(title)
+        hint = QLabel(
+            "只读查看本机 OCR 存档和长期记忆摘要；搜索只在本机做，不会把存档发给模型。\n"
+            "时间取微信聊天界面的时间线；~ 是按相邻时间线近似，标「录入」的是旧存档/没赶时间线的时间。"
+        )
+        hint.setWordWrap(True)
+        hint.setStyleSheet(f"color: {_MUTED};")
+        root.addWidget(hint)
+
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        row.addWidget(QLabel("会话"))
+        self.chatBox = QComboBox()
+        self.chatBox.setMinimumWidth(0)
+        self.chatBox.currentIndexChanged.connect(self._show_chat)
+        row.addWidget(self.chatBox, 1)
+        refresh = QPushButton("刷新")
+        refresh.clicked.connect(self.refresh)
+        row.addWidget(refresh)
+        root.addLayout(row)
+
+        self.searchEdit = QLineEdit()
+        self.searchEdit.setPlaceholderText("搜索消息文字或发言人…")
+        self.searchEdit.setClearButtonEnabled(True)
+        self.searchEdit.textChanged.connect(self._render)
+        root.addWidget(self.searchEdit)
+
+        self.summaryBox = QPlainTextEdit()
+        self.summaryBox.setReadOnly(True)
+        self.summaryBox.setFixedHeight(104)
+        self.summaryBox.setPlaceholderText("这个会话还没有长期记忆摘要（攒够 20 条未摘要消息后自动生成）。")
+        root.addWidget(self.summaryBox)
+
+        self.text = QPlainTextEdit()
+        self.text.setReadOnly(True)
+        self.text.setLineWrapMode(QPlainTextEdit.LineWrapMode.WidgetWidth)
+        root.addWidget(self.text, 1)
+
+        foot = QHBoxLayout()
+        self.countLabel = QLabel("")
+        self.countLabel.setStyleSheet(f"color: {_MUTED};")
+        foot.addWidget(self.countLabel, 1)
+        close = QPushButton("关闭")
+        close.setObjectName("primary")
+        close.clicked.connect(self.close)
+        foot.addWidget(close)
+        root.addLayout(foot)
+        self.refresh()
+
+    def refresh(self):
+        current = self.chatBox.currentText()
+        chats = self.store.list_chats()
+        self.chatBox.blockSignals(True)
+        self.chatBox.clear()
+        for item in chats:
+            self.chatBox.addItem(f"{item['chat']} · {item['count']} 条", item["chat"])
+        self.chatBox.blockSignals(False)
+        if not chats:
+            self._data = None
+            self.summaryBox.setPlainText("")
+            self.text.setPlainText("还没有本地聊天存档。\n收到消息或补录历史后，这里会出现记录。")
+            self.countLabel.setText("0 条")
+            return
+        idx = self.chatBox.findData(current)
+        if idx < 0:
+            idx = 0
+        self.chatBox.setCurrentIndex(idx)
+        self._show_chat()
+
+    def _show_chat(self, *_args):
+        chat = self.chatBox.currentData()
+        if not chat:
+            return
+        self._data = self.store.load(chat)
+        self._render()
+
+    def _render(self, *_args):
+        data = self._data or {}
+        msgs = list(data.get("messages") or [])
+        query = self.searchEdit.text().strip().casefold()
+        if query:
+            shown = [m for m in msgs
+                     if query in str(m.get("text") or "").casefold()
+                     or query in str(m.get("name") or "").casefold()
+                     or query in _speaker(m).casefold()]
+        else:
+            shown = msgs
+        summary = str((data.get("summary") or {}).get("text") or "").strip()
+        self.summaryBox.setPlainText(summary)
+        if shown:
+            self.text.setPlainText("\n".join(format_message(m) for m in shown))
+        elif query:
+            self.text.setPlainText("没有匹配的消息。")
+        else:
+            self.text.setPlainText("这个会话还没有存档消息。")
+        if query:
+            self.countLabel.setText(f"匹配 {len(shown)} 条 / 共 {len(msgs)} 条")
+        else:
+            self.countLabel.setText(f"共 {len(msgs)} 条 · 摘要 {len(summary)} 字")
+
+    def showEvent(self, event):
+        # 窗口重新露出时刷新一次，存档在后台更新了也能看到
+        try:
+            self.refresh()
+        except Exception:
+            pass
+        super().showEvent(event)
+
+
+if __name__ == "__main__":
+    import os
+    import sys
+    import tempfile
+
+    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    from PySide6.QtWidgets import QApplication
+    from core.memory import MemoryStore
+
+    app = QApplication.instance() or QApplication([])
+    with tempfile.TemporaryDirectory() as td:
+        store = MemoryStore(td)
+        store.append("小A", [("her", "周六去爬山吗"), ("me", "行 几点"), ("her", "八点地铁口")])
+        store.set_summary("小A", "关系：朋友；约了周末爬山")
+        w = ArchiveWindow(store)
+        w.show()
+        app.processEvents()
+        assert w.chatBox.count() == 1
+        assert "周六去爬山吗" in w.text.toPlainText()
+        w.searchEdit.setText("地铁")
+        app.processEvents()
+        assert "八点地铁口" in w.text.toPlainText() and "周六去爬山吗" not in w.text.toPlainText()
+        w.searchEdit.setText("不存在")
+        app.processEvents()
+        assert "没有匹配" in w.text.toPlainText()
+        w.close()
+    print("archivewin ok")

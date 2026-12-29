@@ -1,0 +1,901 @@
+# -*- coding: utf-8 -*-
+"""父进程：只管界面。截图 + OCR 在 app/worker.py 的子进程里跑，队列里收新消息 →
+冒出新的对方消息才调 engine → 悬浮窗给 3 条候选 → 人点「填入」。发送永远手动。静默期零调用。
+上下文、结果、聊天记录都按会话名（子进程 OCR 头部标题得来）分开存，切会话不串味。
+
+    pip install -r requirements.txt  # RapidOCR 3.x / PP-OCRv6 + numpy + windows-capture + PySide6
+两个模型（判断 Jev / 起草语言模型）的来源和 key 在独立设置页填写，不用改代码。IDE 里直接 Run。
+"""
+import ctypes
+import multiprocessing
+import os
+import queue
+import threading
+import time
+import traceback
+from collections import deque
+
+from app import settings, update, worker
+from app.capture import find_chat_hwnd
+from app.fill import fill
+from app.autoscroll import scroll_chat_up
+from app.overlay import Overlay
+from app.version import VERSION
+from core.engine import analyze
+from core import memory as memory_core
+from core.voice import voice_profile
+from core import semantic as semantic_core
+from app.i18n import T
+
+# {会话名: {history, result, rev, target, senders}}：每个会话各自的上下文、上次结果和版本号，互不串味
+# history 里是 [(who, text, name)]，engine 只认 her/me，name 是群里的发言人（单聊/自己说的是 None）；
+# v0.3 起 history 是 (who, text, name, archive_id)，重启时从 data/archive/ 恢复最近 HISTORY_MAX 条；
+# 实际喂模型几条由设置里的「参考上下文」决定，更早的由长期记忆摘要 / 相关历史片段补。
+# senders：这个群里发过言的人，去重、最近的排最前；target：用户挑的回复对象（None = 跟着最近那个走）
+chats = {}
+state = {"area": None, "busy": False, "rerun": None, "hwnd": None, "chat": "",
+         "backfill": False, "backfill_added": 0, "backfill_updated": 0,
+         "backfill_titles": set(), "backfill_auto": False, "backfill_pages": 20,
+         "backfill_page_done": 0, "backfill_scroll_at": 0.0,
+         "backfill_snap_at": 0.0, "backfill_last_scroll_at": 0.0}
+results = queue.Queue()
+update_result = queue.Queue()  # 独立小队列，别跟 results 的 (kind, r, title, revision) 形状搅在一起
+summary_result = queue.Queue()  # 长期记忆摘要在后台线程里生成，结果回主线程 log
+summary_jobs = set()  # 正在后台更新摘要的会话名，防同一会话并发重复调用
+review_result = queue.Queue()  # 存档 OCR 自动校对在后台线程里跑，结果回主线程 log
+review_jobs = set()  # 正在校对的会话名；和 summary_jobs 互斥，先校对再重生成摘要
+warm_jobs = set()  # 正在后台预热语义向量的会话名
+memory_store = None
+backfill_on = None  # multiprocessing.Event，父进程置位时 worker 改发整屏快照
+HISTORY_MAX = 300
+
+
+def get_memory():
+    """长期记忆存储（data/archive/）：按会话 JSON，首次用时创建，测试可替换。"""
+    global memory_store
+    if memory_store is None:
+        memory_store = memory_core.MemoryStore(settings.data_dir(), limit=settings.archive_limit())
+    return memory_store
+
+
+def chat_of(title):
+    chat = chats.get(title)
+    if chat is not None:
+        return chat
+    chat = {"history": deque(maxlen=HISTORY_MAX), "result": None, "rev": 0,
+            "target": None, "senders": [], "need_merge": True}
+    # 重启恢复：把上次存档里的最近消息读回来；第一次 OCR 批（可能是当前可见窗口重报）
+    # 由 drain() 用 merge_initial 去重后再决定要不要追加。
+    if settings.memory_enabled():
+        try:
+            data = get_memory().load(title)
+            for m in data.get("messages", [])[-HISTORY_MAX:]:
+                chat["history"].append((m.get("who"), m.get("text"), m.get("name"), int(m.get("id") or 0)))
+            senders = []
+            for m in reversed(data.get("messages", [])):
+                name = m.get("name")
+                if m.get("who") == "her" and name and name not in senders:
+                    senders.append(name)
+            chat["senders"] = senders[:30]
+        except Exception:
+            traceback.print_exc()  # 存档坏了不能影响正常聊天
+    chats[title] = chat
+    return chat
+
+
+def target_of(title):
+    """这个会话现在的回复对象：用户挑过且人还在就用它，否则用最近说话的那个；单聊没有发言人 → None。"""
+    chat = chat_of(title)
+    if chat["target"] in chat["senders"]:
+        return chat["target"]
+    return chat["senders"][0] if chat["senders"] else None
+
+
+def fill_reply(text):
+    if state["hwnd"] is None:  # 子进程重开过，hwnd 可能换了，用最新的
+        raise RuntimeError(T("未找到聊天窗口，请确认已经打开"))
+    if state["area"] is None:
+        raise RuntimeError(T("输入区域尚不可用，请确认聊天窗口可见（不要最小化）"))
+    if settings.reply_target() and ov.at_prefix_enabled():
+        target = target_of(ov.current_chat())  # 填进去的是界面上正看着的那个会话的对象
+        if target:
+            text = f"@{target} " + text  # 纯文本，微信不认成真正的 @，只是让群里看得出在跟谁说
+    fill(state["hwnd"], state["area"], text)
+
+
+def spawn_worker():
+    """开一个采集子进程，它跟着 capture_on 走：置位=采集，清掉=暂停。"""
+    p = multiprocessing.Process(target=worker.run,
+                                args=(q, state["hwnd"], capture_on, debug_on, state.get("app"),
+                                      backfill_on),
+                                daemon=True)
+    p.start()
+    return p
+
+
+def set_debug(on):
+    """调试视图开关：开 → 开窗 + 置位（子进程这才开始送帧，一帧 2~3MB）；关 → 清掉 + 收窗。"""
+    global dbg
+    if not on:
+        debug_on.clear()
+        if dbg is not None:
+            dbg.hide()
+        return
+    if dbg is None:
+        from app.debugwin import DebugWindow
+
+        dbg = DebugWindow(on_close=on_debug_closed)
+    dbg.show()
+    debug_on.set()
+
+
+def on_debug_closed():
+    """用户直接关了调试窗 = 把开关也关了，否则设置页显示开着但没窗。"""
+    debug_on.clear()
+    ov.set_debug_switch(False)
+    settings.save(debug_view_on=False)
+
+
+def on_language_changed():
+    """主界面切换语言后，同步刷新已经打开过的调试窗。"""
+    if dbg is not None:
+        dbg.retranslate()
+
+
+def on_toggle_capture(on):
+    """标题栏开关。启动时没找到微信就没有子进程，这会儿再找一次，找到了才真开得起来。"""
+    global child
+    if not on:
+        capture_on.clear()
+        if state.get("backfill"):
+            stop_backfill()
+        return
+    if child is None:
+        try:
+            state["hwnd"], found = find_chat_hwnd()
+            state["app"] = found.key
+        except RuntimeError:
+            ov.set_capture(False, "未找到聊天窗口，打开后再开启采集")
+            return
+        child = spawn_worker()
+    capture_on.set()
+
+
+def prepare_memory(title, msgs, reply_to=None):
+    """给一次分析准备长期记忆：必要时增量更新摘要，再按当前话题检索旧消息。
+    所有网络/读盘失败都吞掉——记忆挂了也要能正常回复。"""
+    if not settings.memory_enabled():
+        return None
+    try:
+        store = get_memory()
+    except Exception:
+        return None
+    summary = ""
+    if title in summary_jobs or title in review_jobs:
+        # 后台摘要/校对线程正在处理这个会话：这次先用旧摘要，别并发重复调模型
+        try:
+            summary = store.get_summary(title)
+        except Exception:
+            summary = ""
+    else:
+        try:
+            summary = memory_core.ensure_summary(
+                store, title, provider=settings.draft_provider(),
+                model=settings.draft_model() or None,
+                base_url=settings.draft_base_url() or None,
+                thinking=settings.thinking(), every=settings.summary_every(), timeout=90,
+            )
+        except Exception:
+            try:
+                summary = store.get_summary(title)  # 摘要更新失败：沿用旧摘要，不拦回复
+            except Exception:
+                summary = ""
+    relevant = []
+    try:
+        # 只排除真正会随「最近原文」一起发出去的最近 context 条；
+        # history 里更早但还没进摘要的消息仍然可以被检索到。
+        window = list(msgs)[-max(1, settings.context()):]
+        recent_ids = []
+        for m in window:
+            if len(m) > 3:
+                try:
+                    recent_ids.append(int(m[3]))
+                except (TypeError, ValueError):
+                    pass
+        query = [str(m[1]) for m in msgs[-2:]]  # 最近两条当检索 query
+        hits = []
+        if settings.semantic_enabled():
+            try:
+                hits = semantic_core.hybrid_retrieve(
+                    store, title, query, exclude_ids=recent_ids,
+                    top_k=settings.retrieval_top_k(),
+                    provider=settings.draft_provider(),
+                    model=settings.embedding_model(),
+                    base_url=settings.draft_base_url() or None,
+                    timeout=30.0,
+                )
+            except Exception:
+                # embedding 不可用（没 key/网络/模型失败）不拦回复：退回原来的关键词检索
+                hits = store.retrieve(title, query, exclude_ids=recent_ids,
+                                      top_k=settings.retrieval_top_k())
+        else:
+            hits = store.retrieve(title, query, exclude_ids=recent_ids,
+                                  top_k=settings.retrieval_top_k())
+        relevant = memory_core.format_relevant(hits)
+    except Exception:
+        relevant = []
+    try:
+        voice = voice_profile(msgs, reply_to)
+    except (ValueError, TypeError, IndexError, KeyError):
+        voice = ""
+    if not summary and not relevant and not voice:
+        return None
+    return {"summary": summary, "relevant": relevant, "voice": voice}
+
+
+def maybe_summarize(title):
+    """消息一多就自动更新长期记忆，不再等「对方新消息触发分析」才做。
+
+    攒够 summary_every（默认 20）条未摘要消息就起后台线程；同一会话只跑一个任务；
+    一次最多跑 6 块（每块最多 60 条），还没摘要完会在 tick 里继续排。补录期间先不跑，
+    等结束补录后统一生成，避免边滚边把半截记录写进摘要。
+    """
+    if state.get("backfill") or not title or title in summary_jobs or title in review_jobs:
+        return
+    if not settings.memory_enabled():
+        return
+    try:
+        store = get_memory()
+        every = settings.summary_every()
+        if len(store.unsummarized(title)) < every:
+            return
+    except Exception:
+        return
+    summary_jobs.add(title)
+
+    def work():
+        chunks = 0
+        try:
+            while chunks < 6:
+                before = len(store.unsummarized(title))
+                if before < every:
+                    break
+                memory_core.ensure_summary(
+                    store, title, provider=settings.draft_provider(),
+                    model=settings.draft_model() or None,
+                    base_url=settings.draft_base_url() or None,
+                    thinking=settings.thinking(), every=every, timeout=90,
+                    max_chunks=1,
+                )
+                chunks += 1
+                if len(store.unsummarized(title)) >= before:
+                    break  # 没进展（模型返回空/异常）就别死循环
+            summary_result.put(("ok", title, chunks))
+        except Exception as e:
+            summary_result.put(("err", title, str(e)[:160]))
+        finally:
+            summary_jobs.discard(title)
+            try:
+                if len(store.unsummarized(title)) >= every:
+                    summary_result.put(("more", title, 0))
+            except Exception:
+                pass
+
+    threading.Thread(target=work, daemon=True).start()
+
+
+def maybe_proofread(title, force=False):
+    """补录结束后自动校对存档：用当前起草模型修正 OCR 错字/残片，再让摘要重生成。
+    force=True 校对整份存档（每次补录结束）；force=False 只校对补录新收/有新旧候选的条目。
+    返回是否真的起了后台任务。"""
+    if state.get("backfill") or not title or title in review_jobs or title in summary_jobs:
+        return False
+    if not settings.memory_enabled() or not settings.has_llm_key():
+        return False
+    try:
+        store = get_memory()
+        data = store.load(title)
+        msgs = data.get("messages", [])
+        if force:
+            has = bool(msgs)
+        else:
+            has = any(m.get("needs_proofread") for m in msgs)
+        if not has:
+            return False
+    except Exception:
+        return False
+    review_jobs.add(title)
+
+    def work():
+        info = {"checked": 0, "changed": 0, "deleted": 0}
+        try:
+            info = memory_core.proofread_archive(
+                store, title, provider=settings.draft_provider(),
+                model=settings.draft_model() or None,
+                base_url=settings.draft_base_url() or None,
+                thinking=settings.thinking(), timeout=90, force=force,
+            )
+            review_result.put(("ok", title, info))
+        except Exception as e:
+            review_result.put(("err", title, str(e)[:160]))
+        finally:
+            review_jobs.discard(title)
+            warm_semantics_bg(title)  # 校对改了文本后，按新文本补向量（后台，不拦摘要/回复）
+            try:
+                maybe_summarize(title)  # 校对改了字/删了残片时 summary 已被清空，会重新生成
+            except Exception:
+                traceback.print_exc()
+
+    threading.Thread(target=work, daemon=True).start()
+    return True
+
+
+def warm_semantics_bg(title):
+    """后台预热语义检索缓存；失败静默（真正查询时还会再试并回退关键词）。"""
+    if not title or title in warm_jobs:
+        return False
+    if not settings.memory_enabled() or not settings.semantic_enabled():
+        return False
+    if not settings.has_llm_key():
+        return False
+    try:
+        store = get_memory()
+        if not store.load(title).get("messages"):
+            return False
+    except Exception:
+        return False
+    warm_jobs.add(title)
+
+    def work():
+        try:
+            semantic_core.warm_cache(
+                store, title, provider=settings.draft_provider(),
+                model=settings.embedding_model(),
+                base_url=settings.draft_base_url() or None, timeout=60.0,
+            )
+        except Exception:
+            pass  # 语义检索有回退，预热失败不打扰
+        finally:
+            warm_jobs.discard(title)
+
+    threading.Thread(target=work, daemon=True).start()
+    return True
+
+
+def analyze_bg(msgs, title, revision, reply_to=None):
+    """后台线程只跑网络调用，结果丢队列；UI 只在主线程的 tick 里动（Qt 不能跨线程碰）。"""
+    try:
+        memory_ctx = prepare_memory(title, msgs, reply_to)
+        results.put(("ok", analyze(msgs, settings.persona(),
+                                   context_note=settings.context_note(),
+                                   context=settings.context(),
+                                   model=settings.draft_model() or None,
+                                   provider=settings.draft_provider(),
+                                   base_url=settings.draft_base_url() or None,
+                                   reply_to=reply_to,
+                                   thinking=settings.thinking(),
+                                   jev_provider=settings.jev_provider(),
+                                   jev_model=settings.jev_model() or None,
+                                   memory=memory_ctx),
+                     title, revision))
+    except Exception as e:
+        results.put(("err", f"{T('分析失败: ')}{e}", title, revision))
+
+
+def check_update_bg():
+    """启动时后台查一次新版本，跟 analyze_bg 一个套路：网络调用在线程里，UI 只在 tick() 里动。"""
+    r = update.check_latest(VERSION)
+    if r:
+        update_result.put(r)
+
+
+def start_analyze(title, msgs):
+    if state.get("backfill"):
+        return  # 补录历史期间不触发模型，避免把旧消息当新消息回复
+    if not settings.has_jev_key():
+        ov.set_status("请先在设置中配置模型", "warning")
+        return
+    if not settings.has_llm_key():
+        ov.set_status(lambda name=settings.draft_provider_name():
+                      f"{T('起草来源 ')}{name}{T(' 没填密钥，去设置里补上')}", "warning")
+        return
+    state["busy"] = True
+    ov.set_busy(True)
+    reply_to = target_of(title) if settings.reply_target() else None  # 开关关着就是今天的行为
+    threading.Thread(target=analyze_bg, args=(msgs, title, chat_of(title)["rev"], reply_to),
+                     daemon=True).start()
+
+
+def refresh_analysis():
+    """主界面「刷新」：用当前会话记录重新生成回复建议，不发送任何消息。
+    只认到对方最后一句为止（如果最新一条是自己刚回的，就把后面的自己消息裁掉，
+    重新给那条对方消息生成回复）；正在分析时排到 rerun，等这一轮结束接着跑。"""
+    title = ov.current_chat() or state.get("chat") or ""
+    if state.get("backfill"):
+        ov.set_status("正在补录历史，先结束补录再刷新", "warning")
+        return
+    if not title:
+        ov.set_status("还没识别到会话，先打开一个聊天窗口", "warning")
+        return
+    msgs = list(chat_of(title)["history"])
+    last_her = max((i for i, m in enumerate(msgs) if m[0] == "her"), default=-1)
+    if last_her < 0:
+        ov.set_status("当前会话还没有对方的消息，等对方发消息后再试", "warning")
+        return
+    msgs = msgs[:last_her + 1]
+    if state["busy"]:
+        state["rerun"] = (title, msgs)
+        ov.set_busy(True)
+    else:
+        start_analyze(title, msgs)
+
+
+def clear_archive():
+    """设置页「清空聊天存档」：删掉 data/archive 下的全部会话存档，并清掉内存里的历史。
+    只影响本地记忆，不动微信、不发消息；返回删掉的会话文件数。"""
+    removed = 0
+    try:
+        removed = get_memory().clear()
+    except Exception:
+        traceback.print_exc()
+    for chat in chats.values():
+        chat["history"].clear()
+        chat["result"] = None
+        chat["rev"] += 1
+        chat["need_merge"] = False
+    state["rerun"] = None
+    ov.invalidate_replies()
+    return removed
+
+
+def start_backfill():
+    """进入历史补录模式：worker 改成每屏发整屏快照（旧→新），main 合并进存档；
+    主线程定时向上发滚轮，每识别完一页再翻下一页（默认 20 页，设置里可改）。
+    期间不触发 Jev/起草，作废在跑的分析，避免把旧消息当成新消息去回复。"""
+    if state.get("backfill"):
+        return True
+    if not capture_on.is_set() or child is None:
+        ov.set_status("先开启采集并打开聊天窗口，再开始补录历史", "warning")
+        return False
+    state["backfill"] = True
+    state["backfill_added"] = 0
+    state["backfill_updated"] = 0
+    state["backfill_titles"] = set()
+    pages = settings.backfill_pages()
+    state["backfill_pages"] = pages
+    state["backfill_page_done"] = 0
+    state["backfill_auto"] = True
+    state["backfill_scroll_at"] = time.time() + 1.8
+    state["backfill_snap_at"] = 0.0
+    state["backfill_last_scroll_at"] = 0.0
+    state["rerun"] = None
+    for c in chats.values():
+        c["rev"] += 1
+    if backfill_on is not None:
+        backfill_on.set()
+    ov.set_busy(False)
+    ov.set_backfill(True)
+    ov.set_status(f"自动补录中：共 {pages} 页，每页识别完自动向上翻；可点「结束补录」提前停", "busy")
+    ov.log(f"自动补录开始：自动向上翻 {pages} 页（每页识别完再翻）")
+    return True
+
+
+def stop_backfill(auto=False):
+    if not state.get("backfill"):
+        return
+    state["backfill"] = False
+    state["backfill_auto"] = False
+    if backfill_on is not None:
+        backfill_on.clear()
+    ov.set_backfill(False)
+    added = int(state.get("backfill_added") or 0)
+    updated = int(state.get("backfill_updated") or 0)
+    pages = int(state.get("backfill_pages") or 0)
+    done = int(state.get("backfill_page_done") or 0)
+    if auto:
+        ov.set_status(f"自动补录完成（{done}/{pages} 页）：新存入 {added} 条。正在校对存档并更新摘要…", "success")
+        ov.log(f"自动补录完成：翻 {done}/{pages} 页，新增 {added} 条")
+    else:
+        ov.set_status(T("补录结束：本次新存入 {count} 条。滚回聊天最底部后，新消息会继续分析").format(count=added), "success")
+        ov.log(T("历史补录结束：新增 {count} 条").format(count=added))
+    if updated:
+        ov.log(f"补录同时校正了 {updated} 处时间/文字")
+    changed_titles = set(state.get("backfill_titles") or [])
+    for title in list(chats):
+        # 补录碰过的会话先让模型对照新旧 OCR 校对，再重生成摘要；没碰过的照常检查摘要
+        if title in changed_titles:
+            started = maybe_proofread(title, force=True)
+            if not started:
+                warm_semantics_bg(title)
+                maybe_summarize(title)
+        else:
+            maybe_summarize(title)
+
+
+def set_backfill(on):
+    if on:
+        start_backfill()
+    else:
+        stop_backfill()
+
+
+def on_target_change(title, name):
+    """用户挑了回复对象：记下来，这个会话里有对方的话就照新对象重跑一次。"""
+    chat = chat_of(title)
+    chat["target"] = name
+    if state.get("backfill"):
+        return
+    msgs = list(chat["history"])
+    if not any(m[0] == "her" for m in msgs):
+        return
+    if state["busy"]:
+        state["rerun"] = (title, msgs)
+        ov.set_busy(True)
+    else:
+        start_analyze(title, msgs)
+
+
+def drain():
+    """把子进程队列里攒的东西全收掉。"""
+    global child
+    while True:
+        try:
+            msg = q.get_nowait()
+        except queue.Empty:
+            return
+        kind = msg[0]
+        if kind == "area":  # 只是窗口挪了位置，坐标跟着更新，别的什么都不用动
+            state["area"] = msg[1]
+            continue
+        if kind == "chat":  # 微信切了会话，界面跟过去（用户正浏览别的会话时也跟，微信是准的）
+            state["chat"] = msg[1]
+            ov.set_chat(msg[1])
+            continue
+        if kind == "debug":  # 调试视图的一帧；窗口不在就直接丢掉
+            if dbg is not None:
+                dbg.show_packet(msg[1])
+            continue
+        if kind == "status":  # 单帧识别失败/报错，提示一下就好，别把正在跑的分析和已知坐标清掉
+            ov.set_status(msg[1], "warning")
+            ov.log(msg[1])
+            continue
+        if kind == "paused":  # 子进程确认已暂停
+            ov.set_capture(False)
+            continue
+        if kind == "resumed":  # 子进程重新开始采集
+            ov.set_capture(True)
+            continue
+        if kind == "dead":  # 采集彻底停了（微信关了之类），这才是真的要清状态
+            state["area"] = None
+            if state.get("backfill"):
+                state["backfill"] = False
+                if backfill_on is not None:
+                    backfill_on.clear()
+                ov.set_backfill(False)
+            for c in chats.values():  # 在跑的分析作废，回来的结果不再往界面上贴
+                c["rev"] += 1
+            state["rerun"] = None
+            ov.invalidate_replies()
+            ov.set_busy(False)
+            ov.set_capture(False, msg[1])
+            ov.log(msg[1])
+            if child is not None:  # 子进程已经不干活了，收掉引用，下次打开开关重开一个
+                child.terminate()
+                child.join()
+                child = None
+            continue
+        if kind == "backfill":  # 补录模式的一屏可见消息（旧→新）；只合并存档，不触发模型
+            _, title, snap, area = msg
+            state["area"] = area
+            if not state.get("backfill"):
+                continue
+            try:
+                batch = []
+                for item in snap:
+                    if len(item) >= 4:
+                        who, name, text, ts = item[:4]
+                    else:
+                        who, name, text = item[:3]
+                        ts = None
+                    batch.append((who, text, name, ts))
+                store = get_memory()
+                result = store.merge_backfill(title, batch)
+                added = int(result.get("added") or 0)
+                updated = int(result.get("updated") or 0)
+                # 只要这一屏处理过，结束时就让模型校对/重生成摘要（哪怕这次没新增，
+                # 也可能是重新滚动来修正旧存档）
+                state.setdefault("backfill_titles", set()).add(title)
+                if added or updated:
+                    chat = chat_of(title)
+                    chat["need_merge"] = False
+                    data = store.load(title)
+                    chat["history"] = deque(
+                        ((m.get("who"), m.get("text"), m.get("name"), int(m.get("id") or 0))
+                         for m in data.get("messages", [])[-HISTORY_MAX:]),
+                        maxlen=HISTORY_MAX,
+                    )
+                    for item in snap:
+                        who, name = item[0], item[1]
+                        if who == "her" and name:
+                            if name in chat["senders"]:
+                                chat["senders"].remove(name)
+                            chat["senders"].insert(0, name)
+                    ov.set_targets(title, chat["senders"], target_of(title))
+                    state["backfill_added"] = int(state.get("backfill_added") or 0) + added
+                    state["backfill_updated"] = int(state.get("backfill_updated") or 0) + updated
+                    if updated:
+                        ov.set_status(f"历史补录中：已新存入 {state['backfill_added']} 条，校正 {state['backfill_updated']} 处，继续向上滚…", "busy")
+                    else:
+                        ov.set_status(T("历史补录中：已新存入 {count} 条，继续向上滚…").format(
+                            count=state["backfill_added"]), "busy")
+                    if added:
+                        ov.log(T("补录 +{count} 条（{chat}）").format(count=added, chat=title))
+                    if updated:
+                        ov.log(f"补录校正 {updated} 处（{title}）")
+                if state.get("backfill_auto"):
+                    # 这一页已经 OCR + 合并完，稍等界面稳定后自动翻下一页
+                    now = time.time()
+                    state["backfill_snap_at"] = now
+                    state["backfill_scroll_at"] = now + 0.9
+            except Exception:
+                traceback.print_exc()
+                ov.set_status("补录时存档失败，请检查 data/archive 是否可写", "warning")
+            continue
+        _, title, new, area = msg
+        state["area"] = area
+        chat = chat_of(title)
+        chat["rev"] += 1  # 这个会话有新消息了，它在跑的分析作废
+        if title == ov.current_chat():  # 看的是别的会话就别把人家的候选划掉
+            ov.invalidate_replies()
+        # v0.3 长期记忆：先存档；重启后的第一批用 merge_initial 和存档尾部对齐，避免重复。
+        # 注意 worker 的 new 是 (who, name, text, chat_time)，MemoryStore 统一吃 (who, text, name, chat_time)。
+        mem_batch = []
+        for item in new:
+            if len(item) >= 4:
+                who, name, text, ts = item[:4]
+            else:
+                who, name, text = item[:3]
+                ts = None
+            mem_batch.append((who, text, name, ts))
+        old_batch = False
+        old_batch_changed = False
+        if settings.memory_enabled():
+            try:
+                store = get_memory()
+                data = store.load(title)
+                max_ts = max((str(m.get("observed_at") or "")
+                              for m in data.get("messages", [])
+                              if m.get("time_source") == "timeline"), default="")
+                batch_ts = [str(item[3]) for item in new
+                            if len(item) > 3 and item[3]]
+                # 这一批的最新时间比存档最新时间还早 → 用户往上滚翻出了旧消息；
+                # 即使这是重启后的第一批（need_merge），也应走补录合并而不是当新消息追加。
+                old_batch = bool(max_ts and batch_ts and max(batch_ts) < max_ts)
+                if chat.get("need_merge") and not old_batch:
+                    store.merge_initial(title, mem_batch)
+                    chat["need_merge"] = False
+                    data = store.load(title)
+                    chat["history"] = deque(
+                        ((m.get("who"), m.get("text"), m.get("name"), int(m.get("id") or 0))
+                         for m in data.get("messages", [])[-HISTORY_MAX:]),
+                        maxlen=HISTORY_MAX,
+                    )
+                elif old_batch:
+                    # 用户往上滚翻出了更早的消息（没有走补录按钮）：按补录合并进正确位置，
+                    # 不能当新消息追加到末尾，更不能触发回复。
+                    res = store.merge_backfill(title, mem_batch)
+                    old_batch_changed = bool(res.get("added") or res.get("updated"))
+                    chat["need_merge"] = False
+                    data = store.load(title)
+                    chat["history"] = deque(
+                        ((m.get("who"), m.get("text"), m.get("name"), int(m.get("id") or 0))
+                         for m in data.get("messages", [])[-HISTORY_MAX:]),
+                        maxlen=HISTORY_MAX,
+                    )
+                else:
+                    for m in store.append_live(title, mem_batch):
+                        chat["history"].append((m.get("who"), m.get("text"), m.get("name"),
+                                                int(m.get("id") or 0)))
+            except Exception:
+                traceback.print_exc()
+                chat["need_merge"] = False
+                for item in new:
+                    who, name, text = item[0], item[1], item[2]
+                    chat["history"].append((who, text, name))
+        else:
+            chat["need_merge"] = False
+            for item in new:
+                who, name, text = item[0], item[1], item[2]
+                chat["history"].append((who, text, name))
+        for item in new:
+            who, name, text = item[0], item[1], item[2]
+            ts = item[3] if len(item) > 3 else None
+            ov.log_message(who, text, name, timestamp=(ts[5:16] if ts else None), chat=title)
+            if who == "her" and name:  # 群里发过言的人，去重后最近的排最前
+                if name in chat["senders"]:
+                    chat["senders"].remove(name)
+                chat["senders"].insert(0, name)
+        ov.set_targets(title, chat["senders"], target_of(title))  # 显不显示这一行由悬浮窗按开关决定
+        started_review = maybe_proofread(title) if old_batch_changed else False
+        if not started_review:
+            if old_batch_changed:
+                warm_semantics_bg(title)
+            maybe_summarize(title)  # 攒够阈值就后台生成，不依赖这一条是否触发分析
+        if state.get("backfill") or old_batch:  # 补录/回滚旧消息：只存档，不触发回复
+            state["rerun"] = None
+            continue
+        if new[-1][0] == "her":  # 只有对方最新说话才值得分析
+            msgs = list(chat["history"])
+            if state["busy"]:
+                state["rerun"] = (title, msgs)
+                ov.set_busy(True)
+            else:
+                start_analyze(title, msgs)
+        else:
+            state["rerun"] = None
+            ov.set_busy(False)
+            ov.set_status("你已回复，等待对方的新消息")
+
+
+def _auto_scroll_tick():
+    """自动补录的节拍器：每页 OCR 合并完 → 等 0.9s → 发一次向上滚轮 → 等下一帧。"""
+    if not state.get("backfill") or not state.get("backfill_auto"):
+        return
+    now = time.time()
+    if now < float(state.get("backfill_scroll_at") or 0):
+        return
+    pages = int(state.get("backfill_pages") or 0)
+    done = int(state.get("backfill_page_done") or 0)
+    if done >= pages:
+        last_scroll = float(state.get("backfill_last_scroll_at") or 0)
+        snap_at = float(state.get("backfill_snap_at") or 0)
+        # 最后一页要等它真的识别/合并回来再收尾；如果滚到顶没有新帧，4 秒后也收
+        if snap_at >= last_scroll or now - last_scroll >= 4.0:
+            stop_backfill(auto=True)
+        else:
+            state["backfill_scroll_at"] = now + 0.4
+        return
+    hwnd, area = state.get("hwnd"), state.get("area")
+    if not hwnd or not area:
+        state["backfill_scroll_at"] = now + 0.8
+        return
+    try:
+        scroll_chat_up(hwnd, area, notches=8)
+    except Exception:
+        traceback.print_exc()
+        state["backfill_auto"] = False
+        ov.set_status("自动翻页失败，请手动向上滚，或检查微信窗口是否被遮挡", "warning")
+        return
+    done += 1
+    state["backfill_page_done"] = done
+    state["backfill_last_scroll_at"] = now
+    state["backfill_scroll_at"] = now + 2.4
+    ov.set_status(f"自动补录中：第 {done}/{pages} 页已向上翻，等待 OCR 识别…", "busy")
+
+
+def tick():
+    try:
+        drain()
+        _auto_scroll_tick()
+        while not update_result.empty():
+            latest, url = update_result.get()
+            ov.set_update(latest, url)
+        while not summary_result.empty():
+            kind, title, info = summary_result.get()
+            if kind == "ok":
+                if info:
+                    ov.log(f"长期记忆摘要已更新（{title}，合并 {info} 块）")
+            elif kind == "err":
+                ov.log(f"长期记忆摘要更新失败（{title}）：{info}")
+            elif kind == "more":
+                maybe_summarize(title)
+        while not review_result.empty():
+            kind, title, info = review_result.get()
+            if kind == "ok":
+                changed = int(info.get("changed") or 0)
+                deleted = int(info.get("deleted") or 0)
+                if changed or deleted:
+                    ov.log(f"存档 OCR 校对完成（{title}）：改正 {changed} 条，删除 {deleted} 条残片")
+                    for ex in (info.get("examples") or [])[:4]:
+                        if ex.get("new") is None:
+                            ov.log(f"  删除：{ex.get('old')}")
+                        else:
+                            ov.log(f"  {ex.get('old')} → {ex.get('new')}")
+                else:
+                    ov.log(f"存档 OCR 校对完成（{title}）：未发现需要改的")
+            elif kind == "err":
+                ov.log(f"存档 OCR 校对失败（{title}）：{info}")
+        while not results.empty():
+            kind, r, title, revision = results.get()
+            state["busy"] = False
+            if state.get("backfill"):  # 补录期间过期的分析结果直接丢掉
+                continue
+            if state["rerun"]:  # 分析期间又来了新消息，接着跑最新的
+                (t, msgs), state["rerun"] = state["rerun"], None
+                start_analyze(t, msgs)
+                continue
+            if revision != chat_of(title)["rev"]:  # 这个会话后来又说话了，这份结果过期了
+                ov.set_busy(False)
+                continue
+            if kind == "ok":
+                chat_of(title)["result"] = r  # 先存着；正看着这个会话才立刻贴上去
+                if title == ov.current_chat():
+                    ov.show(r)
+                else:
+                    ov.set_busy(False)
+            else:
+                ov.set_busy(False)
+                ov.set_status("生成失败，请检查网络和服务设置；新消息到来后会重试。", "error")
+                ov.log(r)
+    except Exception:
+        traceback.print_exc()  # 一帧出错不退出
+    ov.after(50, tick)
+
+
+def _sanitize_proxy_env() -> None:
+    """清掉 NO_PROXY 里的 IPv6 回环项：Windows 环境块可能同时带大写/小写两份，
+    某些启动器（如 DSH）还会注入 ::1 / [::1]；内置 httpx2 把它们拼成 all://*[::1]，
+    解析时直接报 Invalid port ':1]'，连正常的 OpenAI 兼容请求都建不起来。失败也不影响主流程。"""
+    try:
+        tokens = []
+        for key in ("NO_PROXY", "no_proxy"):
+            raw = os.environ.get(key, "")
+            if raw:
+                tokens.extend(t.strip() for t in raw.split(",") if t.strip())
+        if tokens:
+            kept = [t for t in tokens if t not in ("::1", "[::1]", "*[::1]")]
+            value = ",".join(dict.fromkeys(kept))
+            os.environ["NO_PROXY"] = value
+            os.environ["no_proxy"] = value
+    except Exception:
+        pass
+
+
+if __name__ == "__main__":  # Windows 的 spawn 会让子进程重新执行本文件，没这行就无限套娃开进程
+    _sanitize_proxy_env()
+    multiprocessing.freeze_support()  # 打包成 exe 后 spawn 出来的子进程会重跑一遍 exe，没这行就无限弹界面
+    ctypes.windll.user32.SetProcessDPIAware()
+    q = multiprocessing.Queue()
+    capture_on = multiprocessing.Event()  # 父子进程共用的开关，置位=采集
+    debug_on = multiprocessing.Event()  # 同上，置位=子进程往队列里送整帧给调试窗
+    backfill_on = multiprocessing.Event()  # 置位=子进程改发整屏快照（历史补录模式）
+    child = dbg = None
+    ov = Overlay(on_fill=fill_reply, on_toggle_capture=on_toggle_capture,
+                 on_target_change=on_target_change, on_toggle_debug=set_debug,
+                 on_language_changed=on_language_changed, on_refresh=refresh_analysis,
+                 on_clear_archive=clear_archive, on_backfill_toggle=set_backfill,
+                 result_of=lambda t: chats.get(t, {}).get("result"))
+    # 启动时就把「已经攒够但还没摘要」的存档补上；不依赖微信窗口是否开着/是否有新消息。
+    if settings.memory_enabled():
+        try:
+            for item in get_memory().list_chats():
+                try:
+                    get_memory().repair(item["chat"])  # 旧存档：按相邻时间线补时间
+                except Exception:
+                    traceback.print_exc()
+                if not maybe_proofread(item["chat"]):
+                    warm_semantics_bg(item["chat"])
+                    maybe_summarize(item["chat"])
+        except Exception:
+            traceback.print_exc()
+    try:
+        state["hwnd"], found = find_chat_hwnd()
+        state["app"] = found.key
+    except RuntimeError:
+        ov.set_capture(False, "未找到聊天窗口，打开后再开启采集")
+    else:
+        capture_on.set()
+        child = spawn_worker()
+    if settings.debug_view():  # 上次开着就直接开回来
+        set_debug(True)
+    if not settings.has_jev_key():
+        ov.set_status("请先在设置中配置模型", "warning")
+        ov.after(0, ov.open_settings)
+    if settings.check_update() and update.parse_version(VERSION):  # 开发版没有版本号，不查也不烦源码用户
+        threading.Thread(target=check_update_bg, daemon=True).start()
+    ov.after(50, tick)
+    try:
+        ov.run()
+    finally:
+        if child is not None:
+            child.terminate()
