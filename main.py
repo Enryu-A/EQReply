@@ -177,11 +177,8 @@ def prepare_memory(title, msgs, reply_to=None):
         store = get_memory()
     except Exception:
         return None
-    try:
-        summary = store.get_summary(title)
-    except Exception:
-        summary = ""
-    relevant = []
+    query = [str(m[1]) for m in msgs[-2:]]
+    hits = []
     try:
         # 只排除真正会随「最近原文」一起发出去的最近 context 条；
         # history 里更早但还没进摘要的消息仍然可以被检索到。
@@ -193,8 +190,6 @@ def prepare_memory(title, msgs, reply_to=None):
                     recent_ids.append(int(m[3]))
                 except (TypeError, ValueError):
                     pass
-        query = [str(m[1]) for m in msgs[-2:]]  # 最近两条当检索 query
-        hits = []
         if settings.semantic_enabled():
             pending = queue.Queue()
             def retrieve():
@@ -212,9 +207,12 @@ def prepare_memory(title, msgs, reply_to=None):
                 pass
         if not hits:
             hits = store.retrieve(title, query, exclude_ids=recent_ids, top_k=settings.retrieval_top_k())
-        relevant = memory_core.format_relevant(hits)
     except Exception:
-        relevant = []
+        hits = []
+    try:
+        summary, relevant = store.reply_memory(title, query, hits)
+    except Exception:
+        summary, relevant = "", []
     try:
         voice = voice_profile(msgs, reply_to)
     except (ValueError, TypeError, IndexError, KeyError):
@@ -544,8 +542,8 @@ def finish_rebuild(title, info):
         with store.write_lock:
             if cancelled() or store.load(title)["messages"][:len(messages)] != messages:
                 status = "存档或设置已变化，未替换摘要。"
-            elif text:
-                store.set_summary(title, text, included_ids=[m["id"] for m in messages])
+            elif text is not None:
+                store.set_summary(title, text, included_ids=[m["id"] for m in messages], rebuild=True)
                 status = "摘要已重建"
     except (OSError, ValueError, KeyError):
         status = "保存失败，未替换摘要。"
