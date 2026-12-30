@@ -99,6 +99,13 @@ class ArchiveWindow(QDialog):
         self.summaryLabel = QLabel("长期记忆摘要")
         self.summaryLabel.setWordWrap(True)
         summary_row.addWidget(self.summaryLabel, 1)
+        self.layerBox = QComboBox()
+        self.layerBox.setAccessibleName("选择记忆分层")
+        self.layerBox.addItem("滚动摘要", "")
+        for group, label in (("facts", "长期事实"), ("events", "重要事件"), ("recent", "近期话题")):
+            self.layerBox.addItem(f"{label} · 查看来源", group)
+        self.layerBox.currentIndexChanged.connect(self._render)
+        summary_row.addWidget(self.layerBox)
         self.rebuildButton = QPushButton("重建摘要")
         self.rebuildButton.setAutoDefault(False)
         self.rebuildButton.clicked.connect(self.rebuild_current)
@@ -239,9 +246,14 @@ class ArchiveWindow(QDialog):
         else:
             shown = msgs
         summary = str((data.get("summary") or {}).get("text") or "").strip()
+        group = self.layerBox.currentData()
+        if group and data:
+            from core.memory_layers import describe
+            summary = describe(data, group)
         self.summaryBox.setPlainText(summary)
         if shown:
-            self.text.setPlainText("\n".join(format_message(m) for m in shown))
+            self.text.setPlainText("\n".join(
+                (f"#{m.get('id')} " if group else "") + format_message(m) for m in shown))
         elif query:
             self.text.setPlainText("没有匹配的消息。")
         else:

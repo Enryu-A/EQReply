@@ -59,6 +59,7 @@ OCR 可能认错昵称、漏掉消息或误判服务号。切换会话、遮挡�
 | `app/` | 窗口采集、OCR、悬浮窗、设置和存档管理 |
 | `core/fast.py`、`core/tone.py`、`core/guard.py` | 三档起草、场景提示和回复检查 |
 | `core/memory.py`、`core/semantic.py` | 本地存档、滚动摘要和混合检索 |
+| [`core/memory_layers.py`](docs/MEMORY-LAYERS.md) | 按会话分开保存事实、事件和近期话题，在存档窗口核对来源 |
 | `benchmark/` | 100 道虚构对话题和评测工具 |
 
 离线回归测试使用模拟服务和临时存档。在线评测需另行启用，详见[评测说明](benchmark/README.md)。

@@ -21,6 +21,11 @@ import re
 from datetime import datetime
 from difflib import SequenceMatcher
 
+if __package__:
+    from . import memory_layers
+else:
+    import memory_layers
+
 DEFAULT_ARCHIVE_LIMIT = 1000
 DEFAULT_SUMMARY_EVERY = 20
 SUMMARY_CHUNK = 60
@@ -243,6 +248,7 @@ class MemoryStore:
         return data
 
     def _write(self, chat: str, data: dict) -> None:
+        memory_layers.attach(data)
         path = self._path(chat)
         tmp = path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
@@ -420,6 +426,11 @@ class MemoryStore:
     def get_summary(self, chat: str) -> str:
         return str(self.load(chat).get("summary", {}).get("text") or "").strip()
 
+    def reply_memory(self, chat: str, query, hits=(), *, budget=SUMMARY_MAX_CHARS, today=None):
+        """把当前会话的事实、有效事件、相关话题和检索片段放进同一份预算。"""
+        return memory_layers.select(self.load(chat), query, hits, budget=budget,
+                                    terms=_terms, format_hits=format_relevant, today=today)
+
     def summarized_ids(self, chat: str) -> set[int]:
         """已经被摘要覆盖的消息 id 集合；兼容只有 through_id 的旧存档。"""
         data = self.load(chat)
@@ -435,7 +446,8 @@ class MemoryStore:
 
     @_serialized
     def set_summary(self, chat: str, text: str, through_id: int = 0,
-                    included_ids: list[int] | set[int] | None = None) -> None:
+                    included_ids: list[int] | set[int] | None = None, *,
+                    removed=(), rebuild=False) -> None:
         data = self.load(chat)
         if included_ids is None:
             # 旧接口：through_id 及之前的消息都算已摘要（实时消息 id 递增时成立）
@@ -443,12 +455,14 @@ class MemoryStore:
                                if int(m.get("id") or 0) <= int(through_id or 0)})
         else:
             included = sorted({int(x) for x in included_ids})
+        previous = None if rebuild else data.get("summary")
         data["summary"] = {
             "text": "" if text is _EMPTY_UPDATE else fit_summary(text),
             "through_id": max(included) if included else 0,
             "included_ids": included,
             "updated_at": _now(),
         }
+        memory_layers.attach(data, previous, text, removed)
         data["updated_at"] = _now()
         self._write(chat, data)
 
@@ -737,12 +751,14 @@ def build_summary_user(previous_summary: str, messages: list[dict]) -> str:
         "<<<聊天记录开始>>>\n" + "\n".join(lines) + "\n<<<聊天记录结束>>>"
     )
     parts.append("仅输出本轮增量 JSON，不要复述整段对话。")
+    parts.append("仅在 facts 的新增陈述开头标明 [事实]、[事件] 或 [近期]，日期只保留原文明示的年月日。"
+                 "未履行的约定仍放在 pending，不加标签。")
     return "\n\n".join(parts)
 
 
 def summarize_messages(previous_summary: str, messages: list[dict], *, provider: str,
                        model: str | None = None, base_url: str | None = None,
-                       thinking: bool = False, timeout: float = 90) -> str:
+                       thinking: bool = False, timeout: float = 90, removed=None) -> str:
     """调用当前起草模型做一次摘要；出错由调用方决定是否继续用旧摘要。"""
     try:
         from .jev_client import _api_key
@@ -763,7 +779,7 @@ def summarize_messages(previous_summary: str, messages: list[dict], *, provider:
     )
     text = str(content or "").strip()
     text = re.sub(r"^```(?:json|markdown|md|text)?\s*|\s*```$", "", text, flags=re.MULTILINE).strip()
-    return parse_summary(text, previous_summary)
+    return parse_summary(text, previous_summary, removed=removed)
 
 
 class SummaryError(ValueError):
@@ -867,7 +883,7 @@ class _EmptyUpdate(str):
 _EMPTY_UPDATE = _EmptyUpdate()
 
 
-def parse_summary(text, previous=""):
+def parse_summary(text, previous="", *, removed=None):
     """Validate the entire delta before advancing the archive cursor."""
     try:
         card = json.loads(text)
@@ -894,6 +910,9 @@ def parse_summary(text, previous=""):
                 raise SummaryError("不能同时删除和保留同一条记忆")
             dest.append(prefix + item)
     pending, facts = _summary_groups("\n".join(old + facts))
+    if removed is not None:
+        # 只有明确解除或纠正的条目才从起草记忆中排除。不能把预算淘汰误判为取消。
+        removed.update(resolved | obsolete)
     if not pending and not facts:
         return _EMPTY_UPDATE  # Explicit removal of the last entry.
     return fit_summary("\n".join(pending + facts))
@@ -929,8 +948,10 @@ def ensure_summary(store: MemoryStore, chat: str, *, provider: str, model: str |
     chunks = 0
     while len(un) >= max(1, int(every)) and chunks < max(1, int(max_chunks)):
         chunk = un[:SUMMARY_CHUNK]
+        removed = set()
         new_summary = summarize_messages(
-            summary, chunk, provider=provider, model=model, base_url=base_url,
+            memory_layers.for_update(store.load(chat), SUMMARY_MAX_CHARS), chunk,
+            provider=provider, model=model, base_url=base_url, removed=removed,
             thinking=thinking, timeout=timeout,
         )
         summary = _batch_text(new_summary)
@@ -938,7 +959,7 @@ def ensure_summary(store: MemoryStore, chat: str, *, provider: str, model: str |
         with store.write_lock:
             if revision != store.summary_revision(chat):
                 return ""
-            store.set_summary(chat, summary, included_ids=included)
+            store.set_summary(chat, summary, included_ids=included, removed=removed)
         chunks += 1
         un = store.unsummarized(chat)
     return summary

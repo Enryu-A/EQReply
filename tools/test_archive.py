@@ -160,6 +160,36 @@ class ArchiveTests(unittest.TestCase):
             semantic.warm_cache(store,"甲",embed_fn=late)
             self.assertFalse(Path(semantic._cache_path(store,"甲")).exists())
 
+    def test_layers_can_be_checked_against_the_archive(self):
+        with tempfile.TemporaryDirectory() as root:
+            store = memory.MemoryStore(root)
+            store.append("甲", [("her", "我喜欢绿茶。"), ("me", "收到。")])
+            store.set_summary("甲", "- [事实] 我喜欢绿茶。", through_id=2)
+            win = archivewin.ArchiveWindow(store)
+            self.addCleanup(win.close)
+            win.layerBox.setCurrentIndex(win.layerBox.findData("facts"))
+            self.assertIn("原文 #1", win.summaryBox.toPlainText())
+            self.assertIn("#1 ", win.text.toPlainText())
+            win.searchEdit.setText("绿茶")
+            self.assertNotIn("收到", win.text.toPlainText())
+            win.layerBox.setCurrentIndex(0)
+            self.assertEqual(win.summaryBox.toPlainText(), store.get_summary("甲"))
+
+    def test_draft_selects_memory_even_if_search_fails(self):
+        with tempfile.TemporaryDirectory() as root:
+            store = memory.MemoryStore(root)
+            store.append("甲", [("her", "我喜欢绿茶。")])
+            store.set_summary("甲", "- [事实] 我喜欢绿茶。\n- [近期] 软件更新。", through_id=1)
+            settings = Mock()
+            settings.context.return_value = 10
+            settings.semantic_enabled.return_value = False
+            with patch.multiple(main, memory_store=store, settings=settings), \
+                    patch.object(store, "retrieve", side_effect=OSError):
+                result = main.prepare_memory("甲", [("her", "绿茶还有吗？")])
+            self.assertIn("绿茶", result["summary"])
+            self.assertNotIn("软件更新", result["summary"])
+            self.assertEqual(result["relevant"], [])
+
     def test_titles(self):
         for title in ("", "  ", "微信", "WeChat", "当前会话", "服务 号（12）", "订阅号消息", "公众号", "服务通知","…"):
             self.assertFalse(chatapps.is_chat(title),title)
