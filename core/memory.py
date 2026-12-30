@@ -845,6 +845,7 @@ def _checked_item(item):
     item = " ".join(item.split()).removeprefix("- ").strip()
     if (not re.search(r'[。！？.!?][”」]*$', item) or not item.rstrip("。！？.!? ")
             or re.search(r'…|\.\.\.$|[\ud800-\udfff]', item) or not _complete(item)
+            or not _complete(item.rstrip("。！？.!? "))
             or item.startswith("[约定]") or not _summary_key(item)):
         raise SummaryError("摘要条目不完整")
     return item
@@ -874,9 +875,8 @@ def parse_summary(text, previous=""):
         raise SummaryError("模型未返回完整摘要") from None
     old, facts = _summary_groups(previous)
     if isinstance(card, list) and card:
-        # Older providers may still return a complete list of facts.
+        # Legacy lists cannot identify obsolete facts. Never infer removal from omission.
         card = dict(pending=[], resolved=[], facts=card)
-        facts = []
     if not isinstance(card, dict):
         raise SummaryError("摘要格式错误")
     if set(card) == {"unchanged"} and card["unchanged"] is True:

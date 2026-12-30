@@ -97,6 +97,59 @@ class ArchiveTests(unittest.TestCase):
             self.assertEqual(store.get_summary("甲"),"")
             self.assertEqual(store.load("甲")["messages"][0]["text"],"新消息")
 
+    def test_summary_only_queues_more_after_six_successful_chunks(self):
+        with tempfile.TemporaryDirectory() as root:
+            store = memory.MemoryStore(root)
+            store.append("甲", [("her", f"讨论{i}") for i in range(6 * memory.SUMMARY_CHUNK + 1)])
+            settings = Mock()
+            settings.summary_every.return_value = 1
+            results = queue.Queue()
+            with patch.multiple(main, memory_store=store, settings=settings, state={},
+                                summary_jobs=set(), review_jobs=set(), summary_result=results), \
+                    patch.object(main.threading, "Thread", side_effect=lambda target, daemon: Mock(start=target)), \
+                    patch.object(memory, "summarize_messages", side_effect=[None, OSError("offline")] + ["摘要"] * 6):
+                main.maybe_summarize("甲")
+                self.assertEqual(results.get_nowait()[:2], ("err", "甲"))
+                self.assertTrue(results.empty())
+                main.maybe_summarize("甲")
+                self.assertEqual(results.get_nowait(), ("err", "甲", "offline"))
+                self.assertTrue(results.empty())
+                main.maybe_summarize("甲")
+                self.assertEqual(results.get_nowait(), ("ok", "甲", 6))
+                self.assertEqual(results.get_nowait(), ("more", "甲", 0))
+                self.assertEqual(len(store.unsummarized("甲")), 1)
+
+    def test_explicit_rebuild_requires_confirmation_and_includes_short_archives(self):
+        with tempfile.TemporaryDirectory() as root:
+            store = memory.MemoryStore(root)
+            store.append("甲", [("her", "模拟消息")])
+            store.set_summary("甲", "未完", through_id=1)
+            results = queue.Queue()
+            settings = Mock()
+            settings.summary_every.return_value = 20
+            win = archivewin.ArchiveWindow(store, on_rebuild=main.start_rebuild)
+            self.addCleanup(win.close)
+
+            def choose(label):
+                box = QApplication.activeModalWidget()
+                next(b for b in box.buttons() if b.text() == label).click()
+
+            with patch.multiple(main, memory_store=store, settings=settings, state={},
+                                summary_jobs=set(), review_jobs=set(), summary_result=results), \
+                    patch.object(main.threading, "Thread", side_effect=lambda target, daemon: Mock(start=target)), \
+                    patch.object(memory, "summarize_messages", return_value="- 完整。") as summarize:
+                QTimer.singleShot(0, lambda: choose("取消"))
+                win.rebuildButton.click()
+                summarize.assert_not_called()
+                self.assertEqual(store.get_summary("甲"), "未完")
+                QTimer.singleShot(0, lambda: choose("重建摘要"))
+                win.rebuildButton.click()
+                kind, title, info = results.get_nowait()
+                self.assertEqual((kind, title), ("rebuild", "甲"))
+                main.finish_rebuild(title, info)
+                self.assertEqual(store.get_summary("甲"), "- 完整。")
+                self.assertEqual(store.load("甲")["messages"][0]["text"], "模拟消息")
+
     def test_late_cache(self):
         with tempfile.TemporaryDirectory() as root:
             store = memory.MemoryStore(root)

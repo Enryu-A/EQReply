@@ -69,6 +69,74 @@ class CommitmentTests(unittest.TestCase):
         self.assertEqual(self.store.get_summary(self.title), "- [约定] 周六见面。")
         self.assertEqual(self.store.summarized_ids(self.title), {1})
 
+    def test_cancel_without_facts_preserves_prior_preferences(self):
+        self.update("周六见", delta(["周六见面。"], facts=["对方不吃辣。"]))
+        self.assertEqual(self.update("取消", delta(resolved=[1])), "- 对方不吃辣。")
+        self.assertIn("对方不吃辣。", self.update("其他", '["下周出差。"]'))
+
+    def test_invalid_fact_cannot_advance_cursor(self):
+        self.update("旧消息", delta(facts=["对方不吃辣。"]))
+        for broken in ("下周六下午三点在（如", "地点（未定。", "地点例如。"):
+            with self.assertRaises(memory.SummaryError):
+                self.update("新消息", delta(facts=[broken]))
+        self.assertEqual(self.store.summarized_ids(self.title), {1})
+        self.assertEqual(self.store.get_summary(self.title), "- 对方不吃辣。")
+
+    def test_sparse_ids_only_retry_uncovered_records(self):
+        self.store.append(self.title, [("her",s) for s in ("第一条","补录内容","最新消息")])
+        self.store.set_summary(self.title, "旧记忆", included_ids={1,3})
+        self.model.side_effect = ["{", delta(facts=["补录已处理。"])]
+        with self.assertRaises(memory.SummaryError):
+            memory.ensure_summary(self.store,self.title,provider="custom_openai",every=1)
+        self.assertEqual(self.store.summarized_ids(self.title), {1,3})
+        memory.ensure_summary(self.store,self.title,provider="custom_openai",every=1)
+        prompt = self.model.call_args.args[5][0]
+        self.assertIn("补录内容", prompt)
+        self.assertNotIn("最新消息", prompt)
+        self.assertEqual(self.store.summarized_ids(self.title), {1,2,3})
+
+    def test_write_error_retries_only_failed_batch(self):
+        self.store.append(self.title,[("her","首批"),("her","末批")])
+        self.model.side_effect = [delta(["周日看展。"]),delta(facts=["新增事实。"]),delta(facts=["新增事实。"])]
+        import os
+        replace = os.replace
+        def fail_second(src, dst):
+            if self.model.call_count == 2:
+                raise OSError("offline")
+            replace(src, dst)
+        with patch.object(memory, "SUMMARY_CHUNK", 1), patch.object(memory.os,"replace",fail_second):
+            with self.assertRaises(OSError):
+                memory.ensure_summary(self.store,self.title,provider="custom_openai",every=1)
+        self.assertEqual(self.store.summarized_ids(self.title), {1})
+        memory.ensure_summary(self.store,self.title,provider="custom_openai",every=1)
+        self.assertEqual(self.model.call_args_list[1],self.model.call_args_list[2])
+        self.assertIn("周日看展",self.store.get_summary(self.title))
+
+    def test_concurrent_rebuild_commit_and_append(self):
+        import main
+        from concurrent.futures import ThreadPoolExecutor
+        self.store.append(self.title, [("her","第一条")])
+        messages = self.store.load(self.title)["messages"]
+        ready, started = threading.Event(), threading.Event()
+        write = self.store._write
+        def gate(chat, data):
+            if len(data["messages"]) == 1:
+                ready.set()
+                self.assertTrue(started.wait(3))
+            write(chat, data)
+        def append():
+            self.assertTrue(ready.wait(3))
+            started.set()
+            self.store.append_live(self.title,[("her","第二条")])
+        info = ("- 完整摘要。", messages, lambda:False, lambda *_:None)
+        with patch.object(main, "memory_store", self.store), patch.object(self.store,"_write",gate), \
+                ThreadPoolExecutor(1) as pool:
+            task = pool.submit(append)
+            main.finish_rebuild(self.title, info)
+            task.result(timeout=4)
+        self.assertEqual([m["text"] for m in self.store.load(self.title)["messages"]],["第一条","第二条"])
+        self.assertEqual(self.store.summarized_ids(self.title),{1})
+
     def test_three_batches(self):
         self.store.append(self.title, [("her", str(i)) for i in range(3)])
         self.model.side_effect = [delta(["明天还书。"]), delta(facts=[

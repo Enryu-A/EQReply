@@ -54,7 +54,7 @@ class SummaryTests(unittest.TestCase):
             memory.ensure_summary(self.store, "演示", provider="custom_openai", every=1)
             self.assertEqual(chat.call_count, 2)
         self.assertEqual(self.store.unsummarized("演示"), [])
-        self.assertEqual(self.store.get_summary("演示"), "- 重新生成成功。")
+        self.assertEqual(self.store.get_summary("演示"), "旧摘要\n- 重新生成成功。")
 
     def test_rebuild_atomic(self):
         old = self.store.load("演示")
