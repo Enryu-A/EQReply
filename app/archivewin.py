@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """「查看聊天存档」管理窗口：按会话看 OCR 存档、长期记忆摘要，支持本地文字搜索。
 
-只管理本地存档，不碰微信、不调模型、不发消息。
+查看和搜索只读本机。仅在用户确认重建摘要后才请求后台调用模型。
 """
 from __future__ import annotations
 
@@ -36,8 +36,9 @@ def format_message(m: dict) -> str:
 
 
 class ArchiveWindow(QDialog):
-    def __init__(self, store, parent=None, *, on_delete=None):
+    def __init__(self, store, parent=None, *, on_delete=None, on_rebuild=None):
         self.on_delete = on_delete
+        self.on_rebuild = on_rebuild
         super().__init__(parent)
         self.store = store
         self._data = None
@@ -82,6 +83,11 @@ class ArchiveWindow(QDialog):
         self.chatBox.setMinimumWidth(0)
         self.chatBox.currentIndexChanged.connect(self._show_chat)
         row.addWidget(self.chatBox, 1)
+        self.rebuildButton = QPushButton("重建摘要")
+        self.rebuildButton.setAutoDefault(False)
+        self.rebuildButton.setVisible(on_rebuild is not None)
+        self.rebuildButton.clicked.connect(self.rebuild_current)
+        row.addWidget(self.rebuildButton)
         refresh = QPushButton("刷新")
         refresh.clicked.connect(self.refresh)
         row.addWidget(refresh)
@@ -120,6 +126,36 @@ class ArchiveWindow(QDialog):
         root.addLayout(foot)
         self.refresh()
 
+    def rebuild_current(self):
+        from core.memory import SUMMARY_CHUNK
+
+        chat = self.chatBox.currentData()
+        if not chat or not self.on_rebuild:
+            return
+        snapshot = self.store.load(chat)
+        count = len(snapshot.get("messages") or [])
+        if not count:
+            self.refresh()
+            return
+        batches = (count + SUMMARY_CHUNK - 1) // SUMMARY_CHUNK
+        box = QMessageBox(self)
+        box.setWindowTitle("重建长期记忆摘要")
+        box.setTextFormat(Qt.TextFormat.PlainText)
+        box.setText(f"从「{chat}」的全部 {count} 条本地消息重新生成摘要？")
+        box.setInformativeText(f"将分 {batches} 批把消息发给当前配置的起草模型，可能产生费用。"
+                               "搜索条件不影响发送范围。全部成功后才替换旧摘要，原始消息不变。")
+        cancel = box.addButton("取消", QMessageBox.ButtonRole.RejectRole)
+        confirm = box.addButton("确认重建", QMessageBox.ButtonRole.AcceptRole)
+        box.setDefaultButton(cancel)
+        box.setEscapeButton(cancel)
+        box.exec()
+        if box.clickedButton() != confirm:
+            return
+        if self.on_rebuild(chat, rebuild=snapshot):
+            self.countLabel.setText("正在后台重建摘要…")
+        else:
+            QMessageBox.information(self, "暂时无法重建", "请开启长期记忆，等补录、校对或其他摘要任务完成后重试。")
+
     def delete_current(self):
         chat = self.chatBox.currentData()
         if not chat or not self.on_delete:
@@ -148,6 +184,7 @@ class ArchiveWindow(QDialog):
         current = self.chatBox.currentData()
         chats = self.store.list_chats()
         self.deleteButton.setEnabled(bool(chats and self.on_delete))
+        self.rebuildButton.setEnabled(bool(chats and self.on_rebuild))
         self.chatBox.blockSignals(True)
         self.chatBox.clear()
         for item in chats:

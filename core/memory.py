@@ -820,6 +820,34 @@ def summarize_messages(previous_summary: str, messages: list[dict], *, provider:
     return _parse_summary(content, previous_summary)
 
 
+def rebuild_summary(store: MemoryStore, chat: str, snapshot: dict, **options) -> bool:
+    """从用户确认的原始消息重新生成。中间结果只放内存，全部成功后再替换旧摘要。"""
+    messages = snapshot.get("messages") or []
+    if not messages or snapshot.get("chat") != chat:
+        return False
+    revision = store.revisions.get(chat, 0)
+
+    def unchanged():
+        return revision == store.revisions.get(chat, 0) and store.load(chat) == snapshot
+
+    summary = ""
+    for start in range(0, len(messages), SUMMARY_CHUNK):
+        if not unchanged():
+            return False
+        chunk = messages[start:start + SUMMARY_CHUNK]
+        result = summarize_messages(summary, chunk, **options)
+        if result is None:
+            return False
+        summary = _pack_summary(result)
+        if summary is None:
+            return False
+    with store.write_lock:
+        if not summary or not unchanged():
+            return False
+        ids = {int(m["id"]) for m in messages}
+        return store.set_summary(chat, summary, included_ids=ids) is not None
+
+
 def ensure_summary(store: MemoryStore, chat: str, *, provider: str, model: str | None = None,
                    base_url: str | None = None, thinking: bool = False,
                    every: int = DEFAULT_SUMMARY_EVERY, timeout: float = 90,

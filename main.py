@@ -224,7 +224,7 @@ def prepare_memory(title, msgs, reply_to=None):
     return {"summary": summary, "relevant": relevant, "voice": voice}
 
 
-def maybe_summarize(title):
+def maybe_summarize(title, *, rebuild=None):
     """消息一多就自动更新长期记忆，不再等「对方新消息触发分析」才做。
 
     攒够 summary_every（默认 20）条未摘要消息就起后台线程；同一会话只跑一个任务；
@@ -232,39 +232,42 @@ def maybe_summarize(title):
     等结束补录后统一生成，避免边滚边把半截记录写进摘要。
     """
     if state.get("backfill") or not title or title in summary_jobs or title in review_jobs:
-        return
+        return False
     if not settings.memory_enabled():
-        return
+        return False
     try:
         store = get_memory()
         every = settings.summary_every()
-        if len(store.unsummarized(title)) < every:
-            return
+        if rebuild is None and len(store.unsummarized(title)) < every:
+            return False
+        options = dict(provider=settings.draft_provider(), model=settings.draft_model() or None,
+                       base_url=settings.draft_base_url() or None, thinking=settings.thinking(), timeout=90)
     except Exception:
-        return
+        return False
     summary_jobs.add(title)
 
     def work():
         chunks = 0
         batch_limit = 6
         try:
+            if rebuild is not None:
+                ok = memory_core.rebuild_summary(store, title, rebuild, **options)
+                summary_result.put(("rebuilt", title, ok))
+                return
             while chunks < batch_limit:
                 before = len(store.unsummarized(title))
                 if before < every:
                     break
-                memory_core.ensure_summary(
-                    store, title, provider=settings.draft_provider(),
-                    model=settings.draft_model() or None,
-                    base_url=settings.draft_base_url() or None,
-                    thinking=settings.thinking(), every=every, timeout=90,
-                    max_chunks=1,
-                )
+                memory_core.ensure_summary(store, title, every=every, max_chunks=1, **options)
                 if len(store.unsummarized(title)) >= before:
                     break  # 无进展时等下次触发，不在 tick 中反复请求
                 chunks += 1
             summary_result.put(("ok", title, chunks))
         except Exception as e:
-            summary_result.put(("err", title, str(e)[:160]))
+            if rebuild is not None:
+                summary_result.put(("rebuilt", title, False))
+            else:
+                summary_result.put(("err", title, str(e)[:160]))
         finally:
             summary_jobs.discard(title)
             try:
@@ -274,6 +277,7 @@ def maybe_summarize(title):
                 pass
 
     threading.Thread(target=work, daemon=True).start()
+    return True
 
 
 def maybe_proofread(title, force=False):
@@ -895,6 +899,8 @@ def tick():
                 ov.log(f"长期记忆摘要更新失败（{title}）：{info}")
             elif kind == "more":
                 maybe_summarize(title)
+            elif kind == "rebuilt":
+                ov.archive_rebuilt(title, info)
         while not review_result.empty():
             kind, title, info = review_result.get()
             if kind == "ok":
@@ -960,6 +966,7 @@ if __name__ == "__main__":  # Windows 的 spawn 会让子进程重新执行本�
                  on_target_change=on_target_change, on_toggle_debug=set_debug,
                  on_language_changed=on_language_changed, on_refresh=refresh_analysis,
                  on_clear_archive=clear_archive, on_delete_archive=delete_archive, on_backfill_toggle=set_backfill,
+                 on_rebuild_summary=maybe_summarize,
                  result_of=lambda t: chats.get(t, {}).get("result"))
     # 启动时就把「已经攒够但还没摘要」的存档补上；不依赖微信窗口是否开着/是否有新消息。
     if settings.memory_enabled():

@@ -268,7 +268,8 @@ class _ReplyCard(_Surface):
 class Overlay:
     def __init__(self, on_fill, on_toggle_capture=None, on_target_change=None, result_of=None,
                  on_toggle_debug=None, on_language_changed=None, on_refresh=None,
-                 on_clear_archive=None, on_backfill_toggle=None, on_delete_archive=None):
+                 on_clear_archive=None, on_backfill_toggle=None, on_delete_archive=None,
+                 on_rebuild_summary=None):
         """result_of(会话名) → 那个会话上次的结果或 None；切着看别的会话时用它把旧结果放回来。
         on_target_change(会话名, 人名) → 用户在群里挑了回复对象。
         on_toggle_debug(开不开) → 开关调试视图那个独立窗口。
@@ -292,6 +293,7 @@ class Overlay:
         self.on_refresh = on_refresh
         self.on_clear_archive = on_clear_archive
         self.on_delete_archive = on_delete_archive
+        self.on_rebuild_summary = on_rebuild_summary
         self.on_backfill_toggle = on_backfill_toggle
         self._backfilling = False
         self.result_of = result_of
@@ -1168,7 +1170,7 @@ class Overlay:
             if win is None:
                 # 不要挂到悬浮窗下面：主窗是置顶的无边框窗，作为 parent 时子对话框
                 # 会在主窗最小化/恢复时被一起收起。独立顶层窗 + 置顶最稳。
-                win = ArchiveWindow(store, on_delete=self.on_delete_archive)
+                win = ArchiveWindow(store, on_delete=self.on_delete_archive, on_rebuild=self.on_rebuild_summary)
                 win.setWindowFlag(Qt.WindowStaysOnTopHint, True)
                 self._archiveWin = win
             else:
@@ -1179,6 +1181,15 @@ class Overlay:
             win.activateWindow()
         except Exception as e:
             self._settings_feedback(f"打开存档失败：{type(e).__name__}", error=True)
+
+    def archive_rebuilt(self, title, ok):
+        status = "摘要已重建" if ok else "重建未完成，未替换摘要。请检查模型设置或存档是否变化后重试。"
+        self.log(f"（{title}）{status}")
+        win = getattr(self, "_archiveWin", None)
+        if win and win.chatBox.currentData() == title:
+            win.refresh()
+            if not ok:
+                win.countLabel.setText("重建未完成，未替换摘要")
 
     def set_debug_switch(self, on):
         """调试窗被用户直接关掉时把开关拨回去；屏蔽信号，免得又回调一圈。"""

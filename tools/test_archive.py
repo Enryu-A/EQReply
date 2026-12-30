@@ -119,6 +119,35 @@ class ArchiveTests(unittest.TestCase):
                 self.assertEqual(results.get_nowait(), ("more", "甲", 0))
                 self.assertEqual(len(store.unsummarized("甲")), 1)
 
+    def test_explicit_rebuild_requires_confirmation_and_includes_short_archives(self):
+        with tempfile.TemporaryDirectory() as root:
+            store = memory.MemoryStore(root)
+            store.append("甲", [("her", "模拟消息")])
+            store.set_summary("甲", "未完", through_id=1)
+            results = queue.Queue()
+            settings = Mock()
+            settings.summary_every.return_value = 20
+            win = archivewin.ArchiveWindow(store, on_rebuild=main.maybe_summarize)
+            self.addCleanup(win.close)
+
+            def choose(label):
+                box = QApplication.activeModalWidget()
+                next(b for b in box.buttons() if b.text() == label).click()
+
+            with patch.multiple(main, memory_store=store, settings=settings, state={},
+                                summary_jobs=set(), review_jobs=set(), summary_result=results), \
+                    patch.object(main.threading, "Thread", side_effect=lambda target, daemon: Mock(start=target)), \
+                    patch.object(memory, "summarize_messages", return_value="- 完整。") as summarize:
+                QTimer.singleShot(0, lambda: choose("取消"))
+                win.rebuildButton.click()
+                summarize.assert_not_called()
+                self.assertEqual(store.get_summary("甲"), "未完")
+                QTimer.singleShot(0, lambda: choose("确认重建"))
+                win.rebuildButton.click()
+                self.assertEqual(results.get_nowait(), ("rebuilt", "甲", True))
+                self.assertEqual(store.get_summary("甲"), "- 完整。")
+                self.assertEqual(store.load("甲")["messages"][0]["text"], "模拟消息")
+
     def test_late_cache(self):
         with tempfile.TemporaryDirectory() as root:
             store = memory.MemoryStore(root)

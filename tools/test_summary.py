@@ -64,6 +64,53 @@ class SummaryTests(unittest.TestCase):
         self.assertIn("带笔记。", self.update())
         self.assertEqual(self.store.summarized_ids(self.chat), {1, 2})
 
+    def test_bilingual_list_boundaries_include_brackets_and_line_breaks(self):
+        for size in (1199, 1200, 1201):
+            with self.subTest(size=size):
+                start = "- [约定] 周六见（图书馆）。\n* Review (draft 2)."
+                end = "\n- " + "细" * (size - len(start) - len("\n- （完）。")) + "（完）。"
+                text = start + end
+                self.assertEqual(len(text), size)
+                self.store.set_summary(self.chat, text)
+                saved = self.store.get_summary(self.chat)
+                self.assertLessEqual(len(saved), 1200)
+                self.assertIn(start.splitlines()[0], saved.splitlines())
+                self.assertTrue(set(saved.splitlines()) <= set(text.splitlines()))
+                if size <= 1200:
+                    self.assertEqual(saved, text)
+
+    def test_rebuild_from_originals_only_commits_after_last_chunk(self):
+        self.append(*[f"原文 {i}" for i in range(memory.SUMMARY_CHUNK + 1)])
+        self.store.set_summary(self.chat, "- 残缺旧记忆…", through_id=1)
+        snapshot = self.store.load(self.chat)
+        self.model.side_effect = [card("首段。"), "{", card("首段。"), card("完整内容。")]
+        for success in (False, True):
+            rebuilt = memory.rebuild_summary(self.store, self.chat, snapshot, provider="custom_openai")
+            self.assertEqual(rebuilt, success)
+            if not success:
+                self.assertEqual(self.store.load(self.chat), snapshot)
+        self.assertNotIn("残缺旧记忆", self.model.call_args_list[0].args[5][0])
+        self.assertIn("首段。", self.model.call_args.args[5][0])
+        self.assertEqual(self.store.get_summary(self.chat), "- 完整内容。")
+        self.assertEqual(self.store.load(self.chat)["messages"], snapshot["messages"])
+        self.assertFalse(self.store.unsummarized(self.chat))
+
+    def test_rebuild_stops_if_the_confirmed_archive_changes(self):
+        self.append("第一条")
+        self.store.set_summary(self.chat, "旧摘要", through_id=1)
+        snapshot = self.store.load(self.chat)
+
+        def late(*args, **kwargs):
+            self.append("刚收到")
+            return card("过时的结果。")
+
+        self.model.side_effect = late
+        for _ in range(2):
+            self.assertFalse(memory.rebuild_summary(self.store, self.chat, snapshot, provider="custom_openai"))
+        self.model.assert_called_once()
+        self.assertEqual(self.store.get_summary(self.chat), "旧摘要")
+        self.assertEqual([m["text"] for m in self.store.unsummarized(self.chat)], ["刚收到"])
+
     def test_multiple_chunks_do_not_lose_or_revive_a_commitment(self):
         meeting = "下周六下午三点在图书馆见面。"
         self.append(*[f"模拟讨论 {n}" for n in range(memory.SUMMARY_CHUNK + 1)])
