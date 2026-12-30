@@ -773,6 +773,15 @@ def _complete(item):
     return not stack and not re.search(r"[,，、:：;；…\-]$|(?:例如|比如|包括|以及|如)$", item)
 
 
+def _summary_priority(line):
+    """0 为未履行约定，1 为其他优先事项，2 为普通记录。"""
+    if re.search(r"已取消|取消了|已完成|已履行|已兑现|已结束|已过期|已见面|见面了|不见面", line):
+        return 2
+    if re.search(r"约好|约定|承诺|下次见面|(?:明天|后天|下周|(?<!上)周[一二三四五六日天末]).{0,24}(?:见面|碰面)", line):
+        return 0
+    return 1 if re.search(r"待办|截止|提醒|尚未", line) else 2
+
+
 def fit_summary(text):
     """Keep complete lines within the storage budget. Never slice an item."""
     text = str(text or "").strip()
@@ -787,16 +796,17 @@ def fit_summary(text):
         lines = re.split(r'(?<=[。！？!?])|(?<=\.)\s+', text)
     unique = list(dict.fromkeys(s.strip() for s in lines if s.strip()))
     # Reserve space for commitments even if the model put them last.
-    priority = re.compile(r"约好|约定|待办|承诺|截止|提醒|尚未|下次见面")
     kept = []
     used = 0
-    for line in sorted(unique, key=lambda s: not priority.search(s)):
+    for line in sorted(unique, key=_summary_priority):
         if not _complete(line) or len(line) > SUMMARY_MAX_CHARS:
             raise SummaryError("无法安全压缩摘要")
         cost = len(line) + bool(kept)
         if used + cost <= SUMMARY_MAX_CHARS:
             kept.append(line)
             used += cost
+        elif _summary_priority(line) == 0:
+            raise SummaryError("未履行的约定合计超出摘要上限")
     if not kept:
         raise SummaryError("无法安全压缩摘要")
     selected = set(kept)
