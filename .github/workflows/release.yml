@@ -23,11 +23,19 @@ jobs:
 
       - uses: actions/setup-python@v5
         with:
-          python-version: '3.11'
+          python-version: '3.12'
           cache: pip
 
       - name: 装依赖
         run: pip install -r requirements.txt pyinstaller
+
+      - name: 离线回归测试
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: python -X utf8 -m unittest tools.test_commitments tools.test_summary tools.test_archive tools.test_tone tools.test_stream tools.test_fast tools.test_guard tools.test_profile tools.test_voice tools.test_rubric benchmark.test_bench
+
+      - name: 检查 OCR 运行环境
+        run: python -X utf8 -c "from app.ocr import _RapidOcrEngine; _RapidOcrEngine()"
 
       - name: 打包
         run: pyinstaller --noconfirm --clean jev.spec
@@ -39,8 +47,10 @@ jobs:
           $exe = 'dist\jev-chat-windows\jev-chat-windows.exe'
           if (-not (Test-Path $exe)) { throw "exe 没生成：$exe" }
           $ver = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME } else { $env:GITHUB_SHA.Substring(0, 7) }
-          $zip = "jev-chat-windows-$ver.zip"
-          Copy-Item -Path LICENSE, NOTICE -Destination 'dist\jev-chat-windows'
+          $zip = "EQReply-$ver-windows-x64.zip"
+          $models = Get-ChildItem 'dist\jev-chat-windows\_internal\rapidocr' -Recurse -Filter '*.onnx'
+          if ($models.Count -lt 2) { throw "缺少 OCR 检测或识别模型" }
+          Copy-Item -Path LICENSE, NOTICE, PRIVACY.md, CHANGELOG.md -Destination 'dist\jev-chat-windows'
           Compress-Archive -Path 'dist\jev-chat-windows' -DestinationPath $zip
           Add-Content -Path $env:GITHUB_OUTPUT -Value "zip=$zip"
           "{0}  {1:N1} MB" -f $zip, ((Get-Item $zip).Length / 1MB)
@@ -58,5 +68,8 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: ${{ steps.pack.outputs.zip }}
-          body: ""
+          body: |
+            Windows x64 用户请下载下方的 EQReply ZIP，完整解压后运行 jev-chat-windows.exe。
+            首次启动时如检测到聊天窗口，程序会自动开始采集。请先阅读包内 PRIVACY.md。
+            更新前请退出旧版并备份 config.json 和 data 目录。详细变更与贡献者见 CHANGELOG.md。
           generate_release_notes: false
