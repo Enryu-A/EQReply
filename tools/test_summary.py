@@ -34,6 +34,33 @@ class SummaryTests(unittest.TestCase):
         self.store.set_summary("演示", text)
         self.assertTrue(self.store.get_summary("演示").endswith("在图书馆见面。"))
 
+    def test_meeting_survives_distinct_discussion_lines(self):
+        meeting = "- 下周六下午三点在图书馆见面。"
+        text = "".join(f"- 模拟讨论记录{i:03}。\n" for i in range(92)) + meeting
+        self.assertGreater(len(text), memory.SUMMARY_MAX_CHARS)
+        saved = memory.fit_summary(text)
+        self.assertLessEqual(len(saved), memory.SUMMARY_MAX_CHARS)
+        self.assertIn(meeting, saved.splitlines())
+        self.assertTrue(set(saved.splitlines()) <= set(text.splitlines()))
+
+    def test_cancelled_meeting_does_not_displace_a_live_one(self):
+        old = "- 约定已取消。" + "甲" * 1178 + "。"
+        live = "- 下周六下午三点在图书馆见面。"
+        self.assertEqual(memory.fit_summary(old + "\n" + live), live)
+
+    def test_commitment_overflow_keeps_the_batch_retryable(self):
+        old = self.store.load("演示")
+        promises = [f"约定：第{i:03}位同学周六在图书馆见面。" for i in range(80)]
+        with patch.object(jev_client, "_api_key", return_value="demo"), \
+                patch.object(llm, "chat", side_effect=[json.dumps(promises), '["约好周六见面。"]']):
+            with self.assertRaises(memory.SummaryError):
+                memory.ensure_summary(self.store, "演示", provider="custom_openai", every=1)
+            self.assertEqual(self.store.load("演示"), old)
+            self.assertEqual([m["id"] for m in self.store.unsummarized("演示")], [2])
+            memory.ensure_summary(self.store, "演示", provider="custom_openai", every=1)
+        self.assertFalse(self.store.unsummarized("演示"))
+        self.assertEqual(self.store.get_summary("演示"), "- 约好周六见面。\n旧摘要")
+
     def test_language(self):
         self.assertEqual(memory.parse_summary('["见面（Room A）。","OK!","OK!"]'),
                          "- 见面（Room A）。\n- OK!")
