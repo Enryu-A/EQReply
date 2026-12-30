@@ -246,8 +246,9 @@ def maybe_summarize(title):
 
     def work():
         chunks = 0
+        batch_limit = 6
         try:
-            while chunks < 6:
+            while chunks < batch_limit:
                 before = len(store.unsummarized(title))
                 if before < every:
                     break
@@ -258,16 +259,16 @@ def maybe_summarize(title):
                     thinking=settings.thinking(), every=every, timeout=90,
                     max_chunks=1,
                 )
-                chunks += 1
                 if len(store.unsummarized(title)) >= before:
-                    break  # 没进展（模型返回空/异常）就别死循环
+                    break  # 无进展时等下次触发，不在 tick 中反复请求
+                chunks += 1
             summary_result.put(("ok", title, chunks))
         except Exception as e:
             summary_result.put(("err", title, str(e)[:160]))
         finally:
             summary_jobs.discard(title)
             try:
-                if len(store.unsummarized(title)) >= every:
+                if chunks == batch_limit and len(store.unsummarized(title)) >= every:
                     summary_result.put(("more", title, 0))
             except Exception:
                 pass
