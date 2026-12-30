@@ -220,6 +220,10 @@ def reply_target() -> bool:
     return bool(_read("reply_target", False))
 
 
+def auto_backup() -> bool:
+    return bool(_read("auto_backup", False))
+
+
 def thinking() -> bool:
     """起草时是否开思考模式：慢且贵，默认关。只有 DeepSeek / OpenRouter / Anthropic / Gemini 吃它。"""
     return bool(_read("thinking", False))
@@ -321,6 +325,7 @@ def save(persona_text: str | None = None, context_note_text: str | None = None,
          jev_model_text: str | None = None, draft_provider_text: str | None = None,
          llm_key_text: str | None = None, draft_model_text: str | None = None,
          draft_base_url_text: str | None = None, reply_target_on: bool | None = None,
+         auto_backup_on: bool | None = None,
          thinking_on: bool | None = None, check_update_on: bool | None = None,
          debug_view_on: bool | None = None, lang_text: str | None = None,
          memory_enabled_on: bool | None = None,
@@ -366,6 +371,7 @@ def save(persona_text: str | None = None, context_note_text: str | None = None,
         "draft_model": keep(draft_model_text, "draft_model"),
         "draft_base_url": keep(draft_base_url_text, "draft_base_url"),
         "reply_target": flag(reply_target_on, reply_target),
+        "auto_backup": flag(auto_backup_on, auto_backup),
         "thinking": flag(thinking_on, thinking),
         "check_update": flag(check_update_on, check_update),
         "debug_view": flag(debug_view_on, debug_view),

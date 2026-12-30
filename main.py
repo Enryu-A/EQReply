@@ -21,7 +21,9 @@ from app.fill import fill
 from app.autoscroll import scroll_chat_up
 from app.overlay import Overlay
 from app.version import VERSION
-from core.engine import analyze
+from core import fast, guard
+from core.questions import JUDGE_QUESTIONS, build_state
+from core.jev_client import ask
 from core import memory as memory_core
 from core.voice import voice_profile
 from core import semantic as semantic_core
@@ -33,7 +35,7 @@ from app.i18n import T
 # 实际喂模型几条由设置里的「参考上下文」决定，更早的由长期记忆摘要 / 相关历史片段补。
 # senders：这个群里发过言的人，去重、最近的排最前；target：用户挑的回复对象（None = 跟着最近那个走）
 chats = {}
-state = {"area": None, "busy": False, "rerun": None, "hwnd": None, "chat": "",
+state = {"area": None, "job": None, "hwnd": None, "chat": "",
          "backfill": False, "backfill_added": 0, "backfill_updated": 0,
          "backfill_titles": set(), "backfill_auto": False, "backfill_pages": 20,
          "backfill_page_done": 0, "backfill_scroll_at": 0.0,
@@ -96,10 +98,13 @@ def fill_reply(text):
         raise RuntimeError(T("未找到聊天窗口，请确认已经打开"))
     if state["area"] is None:
         raise RuntimeError(T("输入区域尚不可用，请确认聊天窗口可见（不要最小化）"))
-    if settings.reply_target() and ov.at_prefix_enabled():
-        target = target_of(ov.current_chat())  # 填进去的是界面上正看着的那个会话的对象
-        if target:
-            text = f"@{target} " + text  # 纯文本，微信不认成真正的 @，只是让群里看得出在跟谁说
+    if ov.current_chat() != state["chat"]:
+        raise RuntimeError("会话已变化，请刷新")
+    chosen = target_of(ov.current_chat()) if settings.reply_target() else None
+    if chosen != ov.reply_recipient:
+        raise RuntimeError("回复对象已变化，请刷新")
+    if chosen and ov.at_prefix_enabled():
+        text = f"@{chosen} " + text  # 纯文本，微信不认成真正的 @，只是让群里看得出在跟谁说
     fill(state["hwnd"], state["area"], text)
 
 
@@ -146,6 +151,8 @@ def on_toggle_capture(on):
     """标题栏开关。启动时没找到微信就没有子进程，这会儿再找一次，找到了才真开得起来。"""
     global child
     if not on:
+        state["job"] = None
+        ov.set_busy(False)
         capture_on.clear()
         if state.get("backfill"):
             stop_backfill()
@@ -162,7 +169,7 @@ def on_toggle_capture(on):
 
 
 def prepare_memory(title, msgs, reply_to=None):
-    """给一次分析准备长期记忆：必要时增量更新摘要，再按当前话题检索旧消息。
+    """给一次分析准备长期记忆：读取已有摘要，限时检索旧消息，摘要由后台更新。
     所有网络/读盘失败都吞掉——记忆挂了也要能正常回复。"""
     if not settings.memory_enabled():
         return None
@@ -170,26 +177,10 @@ def prepare_memory(title, msgs, reply_to=None):
         store = get_memory()
     except Exception:
         return None
-    summary = ""
-    if title in summary_jobs or title in review_jobs:
-        # 后台摘要/校对线程正在处理这个会话：这次先用旧摘要，别并发重复调模型
-        try:
-            summary = store.get_summary(title)
-        except Exception:
-            summary = ""
-    else:
-        try:
-            summary = memory_core.ensure_summary(
-                store, title, provider=settings.draft_provider(),
-                model=settings.draft_model() or None,
-                base_url=settings.draft_base_url() or None,
-                thinking=settings.thinking(), every=settings.summary_every(), timeout=90,
-            )
-        except Exception:
-            try:
-                summary = store.get_summary(title)  # 摘要更新失败：沿用旧摘要，不拦回复
-            except Exception:
-                summary = ""
+    try:
+        summary = store.get_summary(title)
+    except Exception:
+        summary = ""
     relevant = []
     try:
         # 只排除真正会随「最近原文」一起发出去的最近 context 条；
@@ -205,22 +196,22 @@ def prepare_memory(title, msgs, reply_to=None):
         query = [str(m[1]) for m in msgs[-2:]]  # 最近两条当检索 query
         hits = []
         if settings.semantic_enabled():
+            pending = queue.Queue()
+            def retrieve():
+                try:
+                    pending.put(semantic_core.hybrid_retrieve(
+                        store, title, query, exclude_ids=recent_ids, top_k=settings.retrieval_top_k(),
+                        provider=settings.draft_provider(), model=settings.embedding_model(),
+                        base_url=settings.draft_base_url() or None, timeout=2.0))
+                except Exception:
+                    pending.put([])
+            threading.Thread(target=retrieve, daemon=True).start()
             try:
-                hits = semantic_core.hybrid_retrieve(
-                    store, title, query, exclude_ids=recent_ids,
-                    top_k=settings.retrieval_top_k(),
-                    provider=settings.draft_provider(),
-                    model=settings.embedding_model(),
-                    base_url=settings.draft_base_url() or None,
-                    timeout=30.0,
-                )
-            except Exception:
-                # embedding 不可用（没 key/网络/模型失败）不拦回复：退回原来的关键词检索
-                hits = store.retrieve(title, query, exclude_ids=recent_ids,
-                                      top_k=settings.retrieval_top_k())
-        else:
-            hits = store.retrieve(title, query, exclude_ids=recent_ids,
-                                  top_k=settings.retrieval_top_k())
+                hits = pending.get(timeout=0.15)
+            except queue.Empty:
+                pass
+        if not hits:
+            hits = store.retrieve(title, query, exclude_ids=recent_ids, top_k=settings.retrieval_top_k())
         relevant = memory_core.format_relevant(hits)
     except Exception:
         relevant = []
@@ -362,24 +353,107 @@ def warm_semantics_bg(title):
     return True
 
 
-def analyze_bg(msgs, title, revision, reply_to=None):
-    """后台线程只跑网络调用，结果丢队列；UI 只在主线程的 tick 里动（Qt 不能跨线程碰）。"""
+draft_slots = threading.BoundedSemaphore(3)
+judge_slots = threading.BoundedSemaphore(2)
+
+
+def insight_bg(job, memory):
+    if not judge_slots.acquire(blocking=False):
+        return
     try:
-        memory_ctx = prepare_memory(title, msgs, reply_to)
-        results.put(("ok", analyze(msgs, settings.persona(),
-                                   context_note=settings.context_note(),
-                                   context=settings.context(),
-                                   model=settings.draft_model() or None,
-                                   provider=settings.draft_provider(),
-                                   base_url=settings.draft_base_url() or None,
-                                   reply_to=reply_to,
-                                   thinking=settings.thinking(),
-                                   jev_provider=settings.jev_provider(),
-                                   jev_model=settings.jev_model() or None,
-                                   memory=memory_ctx),
-                     title, revision))
-    except Exception as e:
-        results.put(("err", f"{T('分析失败: ')}{e}", title, revision))
+        context = build_state(guard.focus(job["msgs"],job["target"]), context_note=settings.context_note(), keep=job["keep"],
+                              reply_to=job["target"], memory={"summary":(memory or {}).get("summary")})
+        info = ask(context, dict(JUDGE_QUESTIONS), timeout=4, provider=settings.jev_provider(),
+                   model=settings.jev_model() or None)
+        results.put((job, "insight", info.get("answers") or {}))
+    except Exception:
+        pass
+    finally:
+        judge_slots.release()
+
+
+def analyze_bg(job):
+    if not draft_slots.acquire(timeout=0.3):
+        results.put((job, "error", "模型繁忙"))
+        return
+    try:
+        msgs, target = job["msgs"], job["target"]
+        if target:
+            memory = {"voice":voice_profile(guard.focus(msgs,target),target)} if settings.memory_enabled() else None
+        else:
+            memory = prepare_memory(job["title"], msgs, target)
+        if state["job"] is not job:
+            return
+        if settings.has_jev_key():
+            threading.Thread(target=insight_bg, args=(job,memory), daemon=True).start()
+        reply = fast.live(msgs, settings.persona(), deadline=job["deadline"],
+                              backup=settings.auto_backup(), stale=lambda: state["job"] is not job,
+                              publish=lambda v: results.put((job, "preview", v)),
+                              provider=settings.draft_provider(),
+                              model=settings.draft_model(), base_url=settings.draft_base_url(),
+                              keep=job["keep"], note=settings.context_note(), target=target,
+                              memory=memory)
+        results.put((job, "reply", reply))
+    except Exception as exc:
+        status = getattr(exc,"status",None)
+        results.put((job, "error", "模型请求失败" + (f"（{status}）" if status else "")))
+    finally:
+        draft_slots.release()
+
+
+def process_replies():
+    job = state["job"]
+    if job and (state["backfill"] or chat_of(job["title"])["rev"] != job["rev"]):
+        state["job"] = job = None
+        ov.set_busy(False)
+    while not results.empty():
+        origin, kind, value = results.get_nowait()
+        if not job or job is not origin:
+            continue
+        title = job["title"]
+        if kind == "preview":
+            if not job.get("shown"):
+                job["preview"] = value
+                if title == ov.current_chat():
+                    ov.preview_reply(value["best_reply"])
+            continue
+        if kind == "insight":
+            job["answers"] = value
+            if job.get("shown"):
+                job["shown"]["answers"] = value
+                if title == ov.current_chat():
+                    ov.update_insight(job["shown"])
+            continue
+        if kind == "reply" and len(value.get("local", [])) == 3 and value.get("rejected"):
+            value["reason"] = "原回复未通过检查"
+        elif kind == "reply" and len(value.get("local", [])) == 3:
+            kind, value = "error", "模型未返回有效回复"
+        if kind == "error":
+            job["error"] = value
+            if job.get("shown") and title == ov.current_chat():
+                ov.set_status(value+"，已保留当前建议", "warning")
+            continue
+        value["answers"] = job["answers"]
+        chat_of(title)["result"] = value
+        late = bool(job.get("shown"))
+        job["shown"] = value
+        if title == ov.current_chat():
+            if late and len(value.get("local", [])) < 3:
+                ov.offer_late(value)
+            else:
+                ov.show(value)
+        else:
+            ov.set_busy(False)
+    if job and not job.get("shown") and (job.get("error") or time.monotonic() >= job["deadline"]):
+        title = job["title"]
+        value = job.get("preview") or fast.finish(job["msgs"], job["target"], keep=job["keep"])
+        value["answers"] = job["answers"]
+        value["reason"] = job.get("error","模型仍在生成")
+        chat_of(title)["result"] = job["shown"] = value
+        if title == ov.current_chat():
+            ov.show(value)
+        else:
+            ov.set_busy(False)
 
 
 def check_update_bg():
@@ -392,24 +466,34 @@ def check_update_bg():
 def start_analyze(title, msgs):
     if state.get("backfill"):
         return  # 补录历史期间不触发模型，避免把旧消息当新消息回复
-    if not settings.has_jev_key():
-        ov.set_status("请先在设置中配置模型", "warning")
-        return
     if not settings.has_llm_key():
+        state["job"] = None
+        ov.set_busy(False)
         ov.set_status(lambda name=settings.draft_provider_name():
                       f"{T('起草来源 ')}{name}{T(' 没填密钥，去设置里补上')}", "warning")
         return
-    state["busy"] = True
+    target = target_of(title) if settings.reply_target() else None
+    if target and not guard.focus(msgs,target):
+        state["job"] = None
+        chat_of(title)["result"] = None
+        ov.set_busy(False)
+        ov.invalidate_replies()
+        ov.set_status("未找到这位群成员的消息，请重新选择回复对象", "warning")
+        return
+    job = dict(title=title, msgs=msgs, rev=chat_of(title)["rev"], target=target,
+               keep=settings.context(), deadline=time.monotonic()+fast.BUDGET, answers={})
+    state["job"] = job
     ov.set_busy(True)
-    reply_to = target_of(title) if settings.reply_target() else None  # 开关关着就是今天的行为
-    threading.Thread(target=analyze_bg, args=(msgs, title, chat_of(title)["rev"], reply_to),
-                     daemon=True).start()
+    def begin():
+        if state["job"] is job:
+            threading.Thread(target=analyze_bg, args=(job,), daemon=True).start()
+    ov.after(100,begin)
 
 
 def refresh_analysis():
     """主界面「刷新」：用当前会话记录重新生成回复建议，不发送任何消息。
     只认到对方最后一句为止（如果最新一条是自己刚回的，就把后面的自己消息裁掉，
-    重新给那条对方消息生成回复）；正在分析时排到 rerun，等这一轮结束接着跑。"""
+    重新给那条对方消息生成回复）；只处理最新请求。"""
     title = ov.current_chat() or state.get("chat") or ""
     if state.get("backfill"):
         ov.set_status("正在补录历史，先结束补录再刷新", "warning")
@@ -423,11 +507,7 @@ def refresh_analysis():
         ov.set_status("当前会话还没有对方的消息，等对方发消息后再试", "warning")
         return
     msgs = msgs[:last_her + 1]
-    if state["busy"]:
-        state["rerun"] = (title, msgs)
-        ov.set_busy(True)
-    else:
-        start_analyze(title, msgs)
+    start_analyze(title, msgs)
 
 
 def clear_archive():
@@ -443,7 +523,8 @@ def clear_archive():
         chat["result"] = None
         chat["rev"] += 1
         chat["need_merge"] = False
-    state["rerun"] = None
+    state["job"] = None
+    ov.set_busy(False)
     ov.invalidate_replies()
     return removed
 
@@ -468,7 +549,7 @@ def start_backfill():
     state["backfill_scroll_at"] = time.time() + 1.8
     state["backfill_snap_at"] = 0.0
     state["backfill_last_scroll_at"] = 0.0
-    state["rerun"] = None
+    state["job"] = None
     for c in chats.values():
         c["rev"] += 1
     if backfill_on is not None:
@@ -523,16 +604,14 @@ def on_target_change(title, name):
     """用户挑了回复对象：记下来，这个会话里有对方的话就照新对象重跑一次。"""
     chat = chat_of(title)
     chat["target"] = name
+    chat["result"] = None
+    ov.invalidate_replies()
     if state.get("backfill"):
         return
     msgs = list(chat["history"])
     if not any(m[0] == "her" for m in msgs):
         return
-    if state["busy"]:
-        state["rerun"] = (title, msgs)
-        ov.set_busy(True)
-    else:
-        start_analyze(title, msgs)
+    start_analyze(title, msgs)
 
 
 def drain():
@@ -574,7 +653,7 @@ def drain():
                 ov.set_backfill(False)
             for c in chats.values():  # 在跑的分析作废，回来的结果不再往界面上贴
                 c["rev"] += 1
-            state["rerun"] = None
+            state["job"] = None
             ov.invalidate_replies()
             ov.set_busy(False)
             ov.set_capture(False, msg[1])
@@ -722,17 +801,14 @@ def drain():
                 warm_semantics_bg(title)
             maybe_summarize(title)  # 攒够阈值就后台生成，不依赖这一条是否触发分析
         if state.get("backfill") or old_batch:  # 补录/回滚旧消息：只存档，不触发回复
-            state["rerun"] = None
+            state["job"] = None
+            ov.set_busy(False)
             continue
         if new[-1][0] == "her":  # 只有对方最新说话才值得分析
             msgs = list(chat["history"])
-            if state["busy"]:
-                state["rerun"] = (title, msgs)
-                ov.set_busy(True)
-            else:
-                start_analyze(title, msgs)
+            start_analyze(title, msgs)
         else:
-            state["rerun"] = None
+            state["job"] = None
             ov.set_busy(False)
             ov.set_status("你已回复，等待对方的新消息")
 
@@ -805,28 +881,7 @@ def tick():
                     ov.log(f"存档 OCR 校对完成（{title}）：未发现需要改的")
             elif kind == "err":
                 ov.log(f"存档 OCR 校对失败（{title}）：{info}")
-        while not results.empty():
-            kind, r, title, revision = results.get()
-            state["busy"] = False
-            if state.get("backfill"):  # 补录期间过期的分析结果直接丢掉
-                continue
-            if state["rerun"]:  # 分析期间又来了新消息，接着跑最新的
-                (t, msgs), state["rerun"] = state["rerun"], None
-                start_analyze(t, msgs)
-                continue
-            if revision != chat_of(title)["rev"]:  # 这个会话后来又说话了，这份结果过期了
-                ov.set_busy(False)
-                continue
-            if kind == "ok":
-                chat_of(title)["result"] = r  # 先存着；正看着这个会话才立刻贴上去
-                if title == ov.current_chat():
-                    ov.show(r)
-                else:
-                    ov.set_busy(False)
-            else:
-                ov.set_busy(False)
-                ov.set_status("生成失败，请检查网络和服务设置；新消息到来后会重试。", "error")
-                ov.log(r)
+        process_replies()
     except Exception:
         traceback.print_exc()  # 一帧出错不退出
     ov.after(50, tick)
@@ -854,6 +909,17 @@ def _sanitize_proxy_env() -> None:
 if __name__ == "__main__":  # Windows 的 spawn 会让子进程重新执行本文件，没这行就无限套娃开进程
     _sanitize_proxy_env()
     multiprocessing.freeze_support()  # 打包成 exe 后 spawn 出来的子进程会重跑一遍 exe，没这行就无限弹界面
+    # 桌面启动器可能保留旧的环境变量，优先使用设置页写入的当前用户值。
+    import winreg
+    for key in (settings.LLM_ENV, settings.JEV_ENV):
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment") as reg:
+                saved = winreg.QueryValueEx(reg, key)[0]
+                if saved:
+                    os.environ[key] = saved
+        except OSError:
+            pass
+    threading.Thread(target=lambda: __import__("openai"), daemon=True).start()
     ctypes.windll.user32.SetProcessDPIAware()
     q = multiprocessing.Queue()
     capture_on = multiprocessing.Event()  # 父子进程共用的开关，置位=采集
@@ -888,7 +954,7 @@ if __name__ == "__main__":  # Windows 的 spawn 会让子进程重新执行本�
         child = spawn_worker()
     if settings.debug_view():  # 上次开着就直接开回来
         set_debug(True)
-    if not settings.has_jev_key():
+    if not settings.has_llm_key():
         ov.set_status("请先在设置中配置模型", "warning")
         ov.after(0, ov.open_settings)
     if settings.check_update() and update.parse_version(VERSION):  # 开发版没有版本号，不查也不烦源码用户

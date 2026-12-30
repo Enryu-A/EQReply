@@ -218,7 +218,7 @@ class _MainWindow(QWidget):
 
 
 class _ReplyCard(_Surface):
-    def __init__(self, owner, index, level, primary=False):
+    def __init__(self, owner, index, level, primary=False, local=False):
         super().__init__(accent=primary)
         self.box = QVBoxLayout(self)
         self.box.setSpacing(6)
@@ -234,7 +234,9 @@ class _ReplyCard(_Surface):
         tag = _Pill(_label(title, 12, fg, True), bg, fit=True, padding=(10, 4))
         tag.setToolTip(hint)
         top.addWidget(tag)
-        if level == "low":
+        if local:
+            top.addWidget(_label("本地备选", 11, _MUTED))
+        elif level == "low":
             top.addWidget(_label("建议改写", 11, fg))
         top.addStretch(1)
         self.copyButton = _tool(FIF.COPY, "复制这条回复", lambda: owner._copy(index), self)
@@ -282,6 +284,7 @@ class Overlay:
         setTheme(Theme.LIGHT)
         setThemeColor("#07c160", save=False)
         self.on_fill = on_fill
+        self.reply_recipient = None
         self.on_toggle_capture = on_toggle_capture
         self.on_target_change = on_target_change
         self.on_toggle_debug = on_toggle_debug
@@ -527,6 +530,11 @@ class Overlay:
         self.status = _label("", 12, _MUTED)
         self.statusPill = _Pill(self.status, "#e8eeea")
         body.addWidget(self.statusPill)
+        self.firstReply = _label("", 14, "#08794B")
+        self.firstReply.setWordWrap(True)
+        self.firstReply.setTextFormat(Qt.TextFormat.PlainText)
+        self.firstReply.hide()
+        body.addWidget(self.firstReply)
         self.progress = IndeterminateProgressBar()
         self.progress.setFixedHeight(3)
         self.progress.hide()
@@ -586,6 +594,11 @@ class Overlay:
             bind(self.emptyTitle, "先设置，再开始", "setText")
             bind(self.emptyHint, "配置模型和人设，\n让建议更贴近你们的对话。", "setText")
         body.addWidget(self.empty)
+        self.lateButton = PushButton("查看模型回复")
+        self.lateButton.hide()
+        self.lateButton.clicked.connect(self._show_late)
+        self._late = None
+        body.addWidget(self.lateButton)
         self.replyBox = QVBoxLayout()
         self.replyBox.setSpacing(10)
         body.addLayout(self.replyBox)
@@ -780,16 +793,23 @@ class Overlay:
             "写那三条候选。OpenAI / Anthropic / Gemini 三种接口都走各自官方 SDK。"
             "默认 DeepSeek 官网直连，国内最快。"
         ))
+        backup_row = QHBoxLayout()
+        backup_row.addWidget(_tlabel("主模型故障时启用备用模型", 13), 1)
+        self.backupSwitch = SwitchButton()
+        self.backupSwitch.setAccessibleName("启用备用模型")
+        backup_row.addWidget(self.backupSwitch)
+        box.addLayout(backup_row)
+        box.addWidget(self._hint(lambda: T("仅限 AMD 的 Qwen3.8-Flash-Next。服务故障时会向同一接口再请求一次 Gemma，可能额外计费。")))
         think_row = QHBoxLayout()
-        think_row.addWidget(_tlabel("起草时开启思考模式", 13), 1)
+        think_row.addWidget(_tlabel("后台摘要与校对开启思考模式", 13), 1)
         self.thinkingSwitch = SwitchButton()
         bind(self.thinkingSwitch, "开", "setOnText")
         bind(self.thinkingSwitch, "关", "setOffText")
-        bind(self.thinkingSwitch, "起草时开启思考模式", "setAccessibleName")
+        bind(self.thinkingSwitch, "后台摘要与校对开启思考模式", "setAccessibleName")
         think_row.addWidget(self.thinkingSwitch)
         box.addLayout(think_row)
         box.addWidget(self._hint(
-            lambda: T("关：秒回，够用。开：模型先想再写，更斟酌但慢好几倍、贵一些。只有 {providers} 认这个开关。")
+            lambda: T("实时回复优先速度，默认关闭思考。此开关仅用于后台任务，支持 {providers}。")
             .format(providers=" / ".join(providers.THINKING))
         ))
         body.addWidget(models)
@@ -1045,6 +1065,7 @@ class Overlay:
         self._set_group(self.jev, settings.jev_provider(), settings.jev_model())
         self._set_group(self.draft, settings.draft_provider(), settings.draft_model())
         self.baseEdit.setText(settings.draft_base_url())
+        self.backupSwitch.setChecked(settings.auto_backup())
         self.thinkingSwitch.setChecked(settings.thinking())
         self.updateSwitch.setChecked(settings.check_update())
         self.memorySwitch.setChecked(settings.memory_enabled())
@@ -1086,6 +1107,7 @@ class Overlay:
                           draft_model_text=self.draft.modelBox.text().strip(),
                           draft_base_url_text=base,
                           reply_target_on=self.targetSwitch.isChecked(),
+                          auto_backup_on=self.backupSwitch.isChecked(),
                           thinking_on=self.thinkingSwitch.isChecked(),
                           check_update_on=self.updateSwitch.isChecked(),
                           memory_enabled_on=self.memorySwitch.isChecked(),
@@ -1251,7 +1273,13 @@ class Overlay:
         else:
             self._empty_text()
 
+    def preview_reply(self, text):
+        if self._busy:
+            self.firstReply.setText("高情商预览 · 其余回复生成中\n" + text)
+            self.firstReply.show()
+
     def set_busy(self, busy):
+        self.firstReply.hide()
         self._busy = busy
         self.progress.setVisible(busy)
         if busy:
@@ -1278,7 +1306,10 @@ class Overlay:
         self.setupButton.setVisible(not configured)
 
     def invalidate_replies(self):
+        self.firstReply.hide()
         self._current = False
+        self._late = None
+        self.lateButton.hide()
         if self.cands:
             bind(self.updated, "上次建议", "setText")
         for card in self.cards:
@@ -1462,6 +1493,7 @@ class Overlay:
 
     def show(self, result):
         """按推荐顺序展示，按钮始终绑定 candidates 的原始索引。"""
+        self.reply_recipient = result.get("reply_to")
         self.cands = result["candidates"]
         self.set_busy(False)
         self._current = bool(self.cands)
@@ -1474,9 +1506,34 @@ class Overlay:
             levels = ["unrated"] * len(self.cands)
         levels = [value if value in LABELS else "unrated" for value in levels]
         for index in ordered(levels, best):
-            card = _ReplyCard(self, index, levels[index], primary=index == best and levels[index] == "high")
+            card = _ReplyCard(self, index, levels[index], primary=index == best and levels[index] == "high",
+                              local=index in result.get("local", []))
             self.replyBox.addWidget(card)
             self.cards.append(card)
+        self.update_insight(result)
+        self.empty.setVisible(not self.cands)
+        self.referenceNote.setVisible(bool(self.cands) and not self._compact)
+        updated_at = datetime.now().strftime("%H:%M")
+        bind(self.updated, lambda: updated_at + " " + T("更新"))
+        if result.get("local"):
+            self.set_status(result.get("reason","部分回复未通过检查" if result.get("rejected") else "模型未给齐三档")+"，本地备选请核对后再用", "warning")
+        elif self.cands:
+            self.set_status("建议已更新，选一句适合你的回复", "success")
+        else:
+            self.set_status("未生成可用回复，请等待下一条新消息。", "error")
+
+    def offer_late(self, result):
+        if not self._current or self._busy:
+            return
+        self._late = result
+        self.lateButton.show()
+        self.set_status("模型已返回，点击下方按钮切换回复", "success")
+
+    def _show_late(self):
+        if self._current and self._late and not self._busy:
+            self.show(self._late)
+
+    def update_insight(self, result):
         reply_to = result.get("reply_to")
         bind(self.insightTitle, lambda: T("对话参考 · 回复给 {name}").format(name=reply_to)
              if reply_to else T("对话参考"))
@@ -1492,17 +1549,11 @@ class Overlay:
             color = "#b44832"
         qss = f"BodyLabel {{ color: {color}; background: transparent; }}"
         setCustomStyleSheet(self.tension, qss, qss)
-        self.empty.setVisible(not self.cands)
-        self.insight.setVisible(bool(self.cands))
-        self.referenceNote.setVisible(bool(self.cands) and not self._compact)
-        updated_at = datetime.now().strftime("%H:%M")
-        bind(self.updated, lambda: updated_at + " " + T("更新"))
-        if self.cands:
-            self.set_status("建议已更新，选一句适合你的回复", "success")
-        else:
-            self.set_status("未生成可用回复，请等待下一条新消息。", "error")
+        self.insight.setVisible(bool(answers) and bool(self.cands))
 
     def _clear_cards(self):
+        self._late = None
+        self.lateButton.hide()
         for card in self.cards:
             self.replyBox.removeWidget(card)
             card.hide()

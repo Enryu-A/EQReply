@@ -40,3 +40,5 @@ config.json.*
 /persona*.txt
 /backup/
 /preview-shots/
+
+/benchmark/reports/

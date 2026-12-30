@@ -1,0 +1,118 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'">
+<title>高情商回复 · 模型实测</title>
+<style>
+*{box-sizing:border-box}body{background:#f3f6f3;color:#19382b;margin:0;font:15px/1.65 "Microsoft YaHei UI",sans-serif}
+main{max-width:1090px;margin:auto;padding:34px 22px 72px}header,.line,.foot,.tools{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+header{padding-bottom:16px;border-bottom:1px solid #d5dfd8}header b{letter-spacing:1.5px}header i{display:inline-block;width:12px;height:12px;background:#0ab865;border-radius:5px;margin-right:10px}
+h1{font-size:clamp(26px,4vw,38px);margin:24px 0 0;letter-spacing:-1px}h2{font-size:20px;margin:0}small,p,th{font-size:13px;color:#587267;font-weight:400}p{margin:6px 0 14px}
+section{background:white;padding:22px 24px;border-radius:18px;border:1px solid #dfe9e2;margin:16px 0}
+.scroll{overflow:auto}table{width:100%;border-collapse:collapse;white-space:nowrap;text-align:right;font-variant-numeric:tabular-nums}
+td,th{padding:12px 9px;border-bottom:1px solid #edf1ee}td:first-child,th:first-child{text-align:left;padding-left:0}td:first-child{font-weight:600}tbody tr:last-child td{border:0}
+.bar{display:flex;align-items:center;justify-content:flex-end;gap:10px;color:#107747;font-weight:600}.track{display:block;background:#e6efe9;border-radius:5px;width:100px;height:8px}.track i{display:block;height:100%;border-radius:5px;background:#10b56a}
+select,button,input,textarea{font:inherit;color:inherit}button,select{background:white;cursor:pointer;border:1px solid #cfddd4;border-radius:9px;padding:6px 12px;font-size:14px}
+button:hover,select:hover{background:#eefaf3}button:disabled{opacity:.4;cursor:auto}button.primary{background:#087644;color:white;border-color:#087644}
+.tools{justify-content:flex-start;margin:14px 0}.talk{padding:15px;background:#f3f7f4;border-radius:10px;margin:12px 0}.talk div{margin:2px 0}.talk strong{color:#0a7145;margin-right:12px}
+.cards{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin:16px 0}.card{padding:15px 16px;border-radius:12px;border:1px solid #d8e4dd;overflow-wrap:anywhere}.card b{color:#087644;font-size:13px}.card div{font-size:17px;margin-top:7px}.muted{color:#819088}
+textarea{width:100%;border-radius:9px;border:1px solid #cfddd4;resize:vertical;padding:8px 12px;font-size:14px}label{font-size:14px}.foot{margin-top:12px}details{font-size:13px;color:#587267}summary{cursor:pointer}#badge{background:#e1f5e8;color:#046c40;padding:4px 10px;border-radius:8px;font-size:13px}
+@media(max-width:720px){main{padding:16px 10px}section{padding:15px}.cards{grid-template-columns:1fr}.card{padding:10px}select{max-width:100%}}
+</style>
+<main>
+<header><b><i></i>EQReply Bench　/　1.2</b><small id="size"></small></header>
+<h1>哪个模型能在 5 秒内给齐三档？</h1>
+<p>同题对比 · 中文模拟微信对话 · 只计模型原文，本地补位不计入成功</p>
+<section>
+<div class="line"><h2>速度与完整性</h2><small id="scope"></small></div>
+<div class="scroll"><table><thead><tr><th>模型</th><th>5 秒内给齐</th><th>4.5 秒内</th><th>完整</th><th>缺档</th><th>失败</th><th>平均</th><th>P95</th></tr></thead><tbody id="table"></tbody></table></div>
+<details open><summary>怎样看这些结果</summary>
+<p>每行分母为实际请求次数。4.5 秒是桌面版的本地备选门槛。缺档包括空回复、解析失败、过滤后不足三条。失败包括请求超时等异常。平均和 P95 只统计完整返回，样本少时 P95 可能等于最慢的一次。没有完整样本时显示横线。</p>
+<p>计时覆盖生成和解析，不含微信截图、OCR、历史检索及界面刷新。三条齐全不代表情商分档正确。不同模型使用当前应用各自的请求参数，本次结果仅代表该接口和配置。</p></details>
+</section>
+<section>
+<div class="line"><h2>逐题复核</h2><label><input id="blind" type="checkbox" checked> 隐藏模型并打乱三档</label></div>
+<div class="tools">
+<select id="scene" aria-label="场景"></select><select id="model" aria-label="模型"></select><select id="filter" aria-label="结果"></select>
+</div>
+<div class="line"><b id="title"></b><span id="badge"></span></div>
+<div class="talk" id="talk"></div>
+<small id="goal"></small><div id="cards" class="cards"></div>
+<p id="observation" hidden></p><div class="tools"><label>哪条最适合发？ <select id="vote"></select></label><label>立场或事实有问题？ <select id="risk"><option>未判断</option><option>有</option><option>没有</option></select></label></div>
+<div class="tools" id="dimensions"></div>
+<textarea id="note" rows="2" placeholder="记录不自然的措辞、情绪理解或事实错误" aria-label="复核意见"></textarea>
+<div class="foot"><div><button id="prev">上一题</button>　<small id="pos"></small>　<button id="next" class="primary">下一题</button></div><button id="export">导出复核记录</button></div>
+<p id="save"></p></section>
+<small>仅在本页处理复核记录，不发送到云端。关闭前请导出记录。测试任务与模型训练无关。</small>
+</main>
+<script>
+const D=__DATA__, $=id=>document.getElementById(id), txt=(id,s)=>$(id).textContent=s;
+const add=(el,tag,text,cls)=>{const a=document.createElement(tag);a.textContent=text;if(cls)a.className=cls;el.append(a);return a};
+const sec=n=>n===null?'—':(n/1000).toFixed(2)+'s';
+const items=new Map(D.items.map(x=>[x.id,x])), tones=['高情商','中情商','低情商'];
+txt('size',D.models.length+' 个模型　·　'+D.items.length+' 道题　·　'+D.rows.length+' 次请求');
+txt('scope','按 5 秒内完整率排列　/　并发 '+D.workers);
+for(const s of D.stats){
+ let tr=add($('table'),'tr','');add(tr,'td',s.model);
+ let b=add(add(tr,'td',''),'div','','bar'), track=add(b,'span','','track');
+ add(track,'i','').style.width=(s.n?100*s.by5/s.n:0)+'%';add(b,'span',s.by5+'/'+s.n);
+ for(const v of [s.byBudget,s.full,s.partial,s.errors,sec(s.mean),sec(s.p95)])add(tr,'td',v);
+}
+function options(id,vs){$(id).replaceChildren();for(const v of vs)$(id).add(new Option(v,v))}
+options('scene',['全部场景',...new Set(D.items.map(x=>x.scene))]);
+options('model',['全部模型',...D.models]);
+options('filter',['完整回复','全部请求','5 秒内完整','完整但迟到','缺档或无有效内容','请求失败']);
+if(!D.rows.some(r=>r.answers.every(Boolean)))$('filter').selectedIndex=1;
+const dims=['像真人','接住情绪','三档有区分','符合人设','立场一致'];
+dims.forEach((name,n)=>{
+ let label=add($('dimensions'),'label',name+' '), sel=add(label,'select','');
+ sel.id='d'+n; options(sel.id,['待评','是','否','不确定']);
+});
+let list=[], i=0, notes={}, current=null;
+function render(){
+ $('observation').hidden=true;
+ let r=list[i], blind=$('blind').checked;
+ $('model').disabled=blind;
+ $('prev').disabled=i===0;$('next').disabled=i>=list.length-1;
+ txt('pos',(r?i+1:0)+' / '+list.length);
+ for(const id of ['talk','goal','cards','title','badge'])txt(id,'');
+ for(const id of ['vote','risk','note',...dims.map((_,n)=>'d'+n)])$(id).disabled=!r;
+ $('note').value='';$('risk').selectedIndex=0;options('vote',['未选择']);
+ if(!r){current=null;txt('title','当前筛选下没有记录');return}
+ let c=items.get(r.id);current=r.model+' / '+r.id;
+ txt('title',c.id+'　'+c.scene+' · '+c.note+(c.target?' · 回复给 '+c.target:''));
+ txt('badge',blind?'匿名复核':r.model+' · '+sec(r.ms)+' · '+r.status);
+ for(const [who,t,name] of c.messages){let line=add($('talk'),'div','');add(line,'strong',name||(who==='me'?'我':'对方'));add(line,'span',t)}
+ txt('goal','观察要点　'+c.expect);
+ if(!blind&&r.observation){
+    txt('observation','助手复核意见 · '+r.observation);$('observation').hidden=false
+ }
+ let labels=['未选择'];
+ r.order.forEach((k,j)=>{
+    let card=add($('cards'),'div','','card'),letter='ABC'[j];
+    add(card,'b',letter+(blind?'':'　'+tones[k]));
+    add(card,'div',r.answers[k]||'没有可用模型回复',r.answers[k]?'':'muted');
+    if(r.answers[k])labels.push(letter)
+ });
+ labels.push('都不合适');options('vote',labels);
+ const n=notes[current]||{};dims.forEach((name,j)=>$('d'+j).value=n.quality?.[name]||'待评');$('vote').value=n.vote||'未选择';$('risk').value=n.risk||'未判断';$('note').value=n.note||'';
+}
+function filter(){
+ list=D.rows.filter(r=>(!$('scene').selectedIndex||items.get(r.id).scene===$('scene').value)&&
+ ($('blind').checked||!$('model').selectedIndex||r.model===$('model').value)&&
+ ($('filter').selectedIndex===0?r.answers.every(Boolean):$('filter').selectedIndex===1||r.status===$('filter').value));
+ i=0;render()
+}
+for(const id of ['scene','filter','model'])$(id).onchange=filter;
+$('blind').onchange=()=>{$('model').selectedIndex=0;let r=list[i];filter();i=Math.max(0,list.indexOf(r));render()};
+$('prev').onclick=()=>{i--;render()};$('next').onclick=()=>{i++;render()};
+for(const id of ['vote','risk','note',...dims.map((_,n)=>'d'+n)])$(id).oninput=()=>{
+ if(!current)return;
+ let r=list[i],vote=$('vote').value;
+ notes[current]={quality:Object.fromEntries(dims.map((name,j)=>[name,$('d'+j).value])),model:r.model,id:r.id,vote,chosen:tones[r.order['ABC'.indexOf(vote)]]||null,risk:$('risk').value,note:$('note').value,blind:$('blind').checked};
+ txt('save','已在本页记录 '+Object.keys(notes).length+' 项，关闭前请导出。')
+};
+$('export').onclick=()=>{
+ let link=document.createElement('a');link.href=URL.createObjectURL(new Blob([JSON.stringify(Object.values(notes),null,2)],{type:'application/json'}));link.download='EQReply-review.json';link.click();setTimeout(()=>URL.revokeObjectURL(link.href),2000)
+};
+filter()
+</script></html>
