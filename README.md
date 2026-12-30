@@ -62,7 +62,7 @@ OCR 可能认错昵称、漏掉消息或误判服务号。切换会话、遮挡�
 离线回归测试使用模拟服务和临时存档。在线评测需另行启用，详见[评测说明](benchmark/README.md)。
 
 ```powershell
-.\.venv\Scripts\python.exe -X utf8 -m unittest tools.test_summary tools.test_archive tools.test_tone tools.test_stream tools.test_fast tools.test_guard tools.test_profile tools.test_voice tools.test_rubric benchmark.test_bench
+.\.venv\Scripts\python.exe -X utf8 -m unittest tools.test_commitments tools.test_summary tools.test_archive tools.test_tone tools.test_stream tools.test_fast tools.test_guard tools.test_profile tools.test_voice tools.test_rubric benchmark.test_bench
 ```
 
 本地打包沿用上游的文件名。运行 `dist\jev-chat-windows\jev-chat-windows.exe` 时保留同目录的 `_internal`。
