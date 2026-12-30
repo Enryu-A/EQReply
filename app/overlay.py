@@ -299,6 +299,7 @@ class Overlay:
         self._backfilling = False
         self.result_of = result_of
         self.cands = []
+        self._sampleAction = None
         self.cards = []
         self._busy = False
         self._current = False
@@ -620,7 +621,12 @@ class Overlay:
         self.historyButton.clicked.connect(self._toggle_history)
         bind(self.historyButton, "展开或收起聊天记录", "setAccessibleName")
         body.addLayout(backfill_row)
-        body.addWidget(self.historyButton)
+        history_row = QHBoxLayout()
+        history_row.addWidget(self.historyButton, 1)
+        self.preferenceButton = bind(PushButton(""), "回复偏好")
+        self.preferenceButton.hide()
+        history_row.addWidget(self.preferenceButton)
+        body.addLayout(history_row)
         self.feed = PlainTextEdit()
         self.feed.setReadOnly(True)
         bind(self.feed, "识别到的聊天内容会显示在这里", "setPlaceholderText")
@@ -1216,6 +1222,15 @@ class Overlay:
         self.pages.setCurrentWidget(self.home)
         self.settingsButton.setEnabled(True)
 
+    def bind_preferences(self, callback):
+        self.preferenceButton.clicked.connect(callback)
+        self.preferenceButton.show()
+
+    def preference_choices(self):
+        if self._busy or not self._current or self._chat != self._shown:
+            return [], None
+        return list(self.cands), self._sampleAction
+
     def _fill(self, index):
         if self._busy or not self._current or index >= len(self.cands):
             return
@@ -1228,12 +1243,14 @@ class Overlay:
             self.log(f"[填入失败] {type(e).__name__}: {e}")
             self.log(f"[填入失败堆栈] {' '.join(traceback.format_exc().split())[:300]}")
             return
+        self._sampleAction = ("填入", index)
         self.set_status("已尝试填入，请确认内容后发送。", "success")
 
     def _copy(self, index):
         if self._busy or not self._current or index >= len(self.cands):
             return
         self.app.clipboard().setText(self.cands[index])
+        self._sampleAction = ("复制", index)
         self.set_status("回复已复制，可粘贴并修改。", "success")
 
     def _refresh(self):
@@ -1536,6 +1553,7 @@ class Overlay:
     def show(self, result):
         """按推荐顺序展示，按钮始终绑定 candidates 的原始索引。"""
         self.reply_recipient = result.get("reply_to")
+        self._sampleAction = None
         self.cands = result["candidates"]
         self.set_busy(False)
         self._current = bool(self.cands)
