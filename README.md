@@ -1,5 +1,7 @@
 # EQReply · 高情商回复
 
+**当前版本 V1.4.4** · [更新记录](CHANGELOG.md)
+
 Windows 微信桌面助手。收到消息后，悬浮窗给出体贴、平实和生硬三种说法。你可以复制、填入或自行改写，**最后由你在微信里发送**。
 
 [快速体验](#快速体验) · [隐私与数据流](PRIVACY.md) · [更新记录](CHANGELOG.md) · [模拟评测](benchmark/README.md)
@@ -17,7 +19,7 @@ Windows 微信桌面助手。收到消息后，悬浮窗给出体贴、平实和
 - **选对象**　群聊可指定成员，按该成员的发言起草。填入时附加的 @昵称 只是文字，不会触发微信提醒。
 - **改人设**　在设置里点击「修改人设」，描述口头禅、句长和不喜欢的说法。也可以留空。
 - **看来源**　约 4.5 秒仍没收齐三档时，缺项会标注「本地备选」。迟到的模型结果可手动查看。AMD 自定义 OpenAI 接口支持首句预览。
-- **管理记忆**　可以搜索、补录和删除单个会话的本地存档。后台摘要和 OCR 校对可单独开启思考模式，不影响实时起草的思考设置。
+- **管理记忆**　可以搜索、补录和删除单个会话的本地存档。旧摘要被截断时，在「查看聊天存档」中选中会话，点击「重建摘要」。确认后会分批发送该会话的历史消息到起草模型，可能产生费用。后台摘要和 OCR 校对可单独开启思考模式，不影响实时起草的思考设置。
 
 ## 快速体验
 
@@ -60,7 +62,7 @@ OCR 可能认错昵称、漏掉消息或误判服务号。切换会话、遮挡�
 离线回归测试使用模拟服务和临时存档。在线评测需另行启用，详见[评测说明](benchmark/README.md)。
 
 ```powershell
-.\.venv\Scripts\python.exe -X utf8 -m unittest tools.test_archive tools.test_tone tools.test_stream tools.test_fast tools.test_guard tools.test_profile tools.test_voice tools.test_rubric benchmark.test_bench
+.\.venv\Scripts\python.exe -X utf8 -m unittest tools.test_summary tools.test_archive tools.test_tone tools.test_stream tools.test_fast tools.test_guard tools.test_profile tools.test_voice tools.test_rubric benchmark.test_bench
 ```
 
 本地打包沿用上游的文件名。运行 `dist\jev-chat-windows\jev-chat-windows.exe` 时保留同目录的 `_internal`。

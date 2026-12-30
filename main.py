@@ -233,7 +233,7 @@ def maybe_summarize(title):
     """
     if state.get("backfill") or not title or title in summary_jobs or title in review_jobs:
         return
-    if not settings.memory_enabled():
+    if not settings.memory_enabled() or not settings.has_llm_key():
         return
     try:
         store = get_memory()
@@ -258,16 +258,16 @@ def maybe_summarize(title):
                     thinking=settings.thinking(), every=every, timeout=90,
                     max_chunks=1,
                 )
-                chunks += 1
                 if len(store.unsummarized(title)) >= before:
-                    break  # 没进展（模型返回空/异常）就别死循环
+                    break
+                chunks += 1
             summary_result.put(("ok", title, chunks))
         except Exception as e:
             summary_result.put(("err", title, str(e)[:160]))
         finally:
             summary_jobs.discard(title)
             try:
-                if len(store.unsummarized(title)) >= every:
+                if chunks == 6 and len(store.unsummarized(title)) >= every:
                     summary_result.put(("more", title, 0))
             except Exception:
                 pass
@@ -508,6 +508,50 @@ def refresh_analysis():
         return
     msgs = msgs[:last_her + 1]
     start_analyze(title, msgs)
+
+
+def start_rebuild(title, messages, done):
+    if not settings.memory_enabled() or not settings.has_llm_key():
+        raise RuntimeError("请先启用长期记忆并配置起草模型。")
+    if state.get("backfill") or title in summary_jobs or title in review_jobs:
+        raise RuntimeError("正在补录或整理这段存档，请稍后重试。")
+    store = get_memory()
+    if not messages or store.load(title)["messages"] != messages:
+        raise RuntimeError("存档已变化，请刷新后重试。")
+    revision = store.summary_revision(title)
+    options = dict(provider=settings.draft_provider(), model=settings.draft_model() or None,
+                   base_url=settings.draft_base_url() or None, thinking=settings.thinking())
+    summary_jobs.add(title)
+
+    def cancelled():
+        return revision != store.summary_revision(title) or not settings.memory_enabled()
+
+    def work():
+        try:
+            text = memory_core.rebuild_summary(messages, cancelled=cancelled, **options)
+        except Exception:
+            text = None
+        summary_result.put(("rebuild", title, (text, messages, cancelled, done)))
+
+    threading.Thread(target=work, daemon=True).start()
+
+
+def finish_rebuild(title, info):
+    text, messages, cancelled, done = info
+    store = get_memory()
+    status = "重建失败，未替换摘要。请检查模型设置或稍后重试。"
+    try:
+        with store.write_lock:
+            if cancelled() or store.load(title)["messages"][:len(messages)] != messages:
+                status = "存档或设置已变化，未替换摘要。"
+            elif text:
+                store.set_summary(title, text, included_ids=[m["id"] for m in messages])
+                status = "摘要已重建"
+    except (OSError, ValueError, KeyError):
+        status = "保存失败，未替换摘要。"
+    finally:
+        summary_jobs.discard(title)
+        done(title, status)
 
 
 def delete_archive(title, count):
@@ -887,7 +931,9 @@ def tick():
             ov.set_update(latest, url)
         while not summary_result.empty():
             kind, title, info = summary_result.get()
-            if kind == "ok":
+            if kind == "rebuild":
+                finish_rebuild(title, info)
+            elif kind == "ok":
                 if info:
                     ov.log(f"长期记忆摘要已更新（{title}，合并 {info} 块）")
             elif kind == "err":
@@ -958,7 +1004,7 @@ if __name__ == "__main__":  # Windows 的 spawn 会让子进程重新执行本�
     ov = Overlay(on_fill=fill_reply, on_toggle_capture=on_toggle_capture,
                  on_target_change=on_target_change, on_toggle_debug=set_debug,
                  on_language_changed=on_language_changed, on_refresh=refresh_analysis,
-                 on_clear_archive=clear_archive, on_delete_archive=delete_archive, on_backfill_toggle=set_backfill,
+                 on_clear_archive=clear_archive, on_delete_archive=delete_archive, on_rebuild=start_rebuild, on_backfill_toggle=set_backfill,
                  result_of=lambda t: chats.get(t, {}).get("result"))
     # 启动时就把「已经攒够但还没摘要」的存档补上；不依赖微信窗口是否开着/是否有新消息。
     if settings.memory_enabled():
