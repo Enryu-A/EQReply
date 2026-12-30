@@ -1,0 +1,153 @@
+"""用户确认后的风格统计。每次启动默认暂停，不保存候选、样例原文或昵称。"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import tempfile
+
+from . import guard, tone
+
+MIN_SAMPLES = 3
+# 涉及安全、冲突和边界时完全交给原有场景约束。
+SKIP = {"risk", "boundary", "conflict", "space", "listen", "vent"}
+SCENES = {
+    "close": "收尾", "thanks": "致谢", "work": "工作", "invite": "邀约",
+    "banter": "打趣", "news": "好消息", "share": "分享", "casual": "日常",
+}
+PARTICLES = "呀啊啦吧呢哦嘛哈哇嗯呗"
+EMOJI = re.compile(r"[\U0001f1e6-\U0001f1ff\U0001f300-\U0001faff\u2600-\u27bf]")
+ENDINGS = {"句号": "。.", "问号": "？?", "感叹号": "！!", "波浪号": "～~"}
+
+
+def scenario(messages, target, keep):
+    rows = guard.focus(messages, target)
+    last = max((i for i, message in enumerate(rows) if message[0] == "her"), default=-1)
+    if last < 0:
+        return ""
+    rows = rows[:last + 1]
+    kind = tone.scene(rows, target, keep, guard.context(rows, target, keep))
+    return kind if kind in SCENES and kind not in SKIP else ""
+
+
+def _key(owner, alias):
+    if not owner:
+        raise ValueError("请先核对会话和回复对象。")
+    encoded = json.dumps([*owner, alias.strip()], ensure_ascii=False).encode()
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def features(sample):
+    """输出的键固定，值只有数字。统计用户确认的最终版本，不读取剪贴板或输入框。"""
+    text = sample.strip()
+    if not text or len(text) > 500:
+        raise ValueError("请填写 1 至 500 字的最终回复。")
+    tail = EMOJI.sub("", text).replace("\ufe0f", "").replace("\u200d", "").strip()
+    parts = [part.strip() for part in re.split(r"[。.!！?？\n]+", tail) if part.strip()]
+    if not parts and EMOJI.search(text):
+        parts = ["☆"]
+    if not parts:
+        raise ValueError("请填写完整回复。")
+    ending = next((k for k, chars in ENDINGS.items() if tail and tail[-1] in chars), "其他结尾")
+    tail = tail.rstrip("。.!！?？～~… \t")
+    result = {"samples": 1, "chars": sum(map(len, parts)), "sentences": len(parts),
+              "emoji": int(bool(EMOJI.search(text))), ending: 1}
+    if tail and tail[-1] in PARTICLES:
+        result[tail[-1]] = 1
+    return result
+
+
+def describe(stats):
+    if not stats:
+        return "尚无已确认样例"
+    count = stats["samples"]
+    length = stats["chars"] / stats["sentences"]
+    endings = "、".join(f"{k} {stats[k]} 次" for k in (*ENDINGS, "其他结尾") if stats.get(k))
+    particles = "、".join(f"「{p}」{stats[p]} 次" for p in PARTICLES if stats.get(p)) or "无"
+    return (f"{count} 条，平均每句 {length:.1f} 字符。{endings}。"
+            f"表情 {stats['emoji']} 次，句尾语气词{particles}。")
+
+
+class Preferences:
+    def __init__(self, root):
+        self.path = Path(root) / "reply_preferences.json"
+        self.active = None
+        self.alias = ""
+        self.activation = None
+
+    def _read(self):
+        try:
+            data = json.loads(self.path.read_text(encoding="utf8"))
+        except FileNotFoundError:
+            return {}
+        if not isinstance(data, dict) or data.get("version") != 1 or not isinstance(data.get("groups"), dict):
+            raise ValueError("无法识别本地偏好文件。")
+        allowed = {"samples", "chars", "sentences", "emoji", "其他结尾", *ENDINGS, *PARTICLES}
+        for key, group in data["groups"].items():
+            if not re.fullmatch(r"[0-9a-f]{64}", key) or not isinstance(group, dict):
+                raise ValueError("无效的对象标识。")
+            for name, stats in group.items():
+                if (name not in SCENES or not isinstance(stats, dict) or not set(stats) <= allowed
+                        or not all(type(n) is int and 0 <= n <= 10**12 for n in stats.values())
+                        or "emoji" not in stats or not all(stats.get(k) for k in ("samples", "chars", "sentences"))):
+                    raise ValueError("无法读取现有风格统计。")
+        return data["groups"]
+
+    def _write(self, groups):
+        if not groups:
+            self.path.unlink(missing_ok=True)
+            return
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = tempfile.NamedTemporaryFile("w", encoding="utf8", dir=self.path.parent, delete=False)
+        try:
+            with tmp:
+                json.dump(dict(version=1, groups=groups), tmp, ensure_ascii=False)
+            os.replace(tmp.name, self.path)
+        finally:
+            Path(tmp.name).unlink(missing_ok=True)
+
+    def resume(self, owner, alias=""):
+        _key(owner, alias)
+        self.active, self.alias = owner, alias.strip()
+        self.activation = object()
+
+    def pause(self):
+        self.active, self.alias = None, ""
+        self.activation = None
+
+    def stats(self, owner, alias=""):
+        return self._read().get(_key(owner, alias), {})
+
+    def confirm(self, owner, kind, sample):
+        if not owner or owner != self.active or kind not in SCENES:
+            raise ValueError("学习已暂停或本场景不适用。")
+        counts = features(sample)
+        groups = self._read()
+        current = groups.setdefault(_key(owner, self.alias), {}).setdefault(kind, {})
+        for name, n in counts.items():
+            current[name] = current.get(name, 0) + n
+        self._write(groups)
+
+    def hint(self, owner, kind):
+        if not owner or owner != self.active or kind not in SCENES:
+            return ""
+        try:
+            stats = self.stats(owner, self.alias).get(kind)
+        except (OSError, ValueError):
+            return ""
+        if not stats or stats["samples"] < MIN_SAMPLES:
+            return ""
+        return ("用户主动确认的同一对象、同类场景统计：" + describe(stats)
+                + "只参考表达节奏，用户明确设置、沟通边界和当前场景优先。不要复述统计或照搬语气词。")
+
+    def reset(self, owner, alias=""):
+        groups = self._read()
+        groups.pop(_key(owner, alias), None)
+        self._write(groups)
+        self.pause()
+
+    def reset_all(self):
+        self.path.unlink(missing_ok=True)
+        self.pause()

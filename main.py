@@ -26,6 +26,7 @@ from core.questions import JUDGE_QUESTIONS, build_state
 from core.jev_client import ask
 from core import memory as memory_core
 from core.voice import voice_profile
+from core.reply_preferences import Preferences, scenario
 from core import semantic as semantic_core
 from app.i18n import T
 
@@ -50,6 +51,7 @@ warm_jobs = set()  # 正在后台预热语义向量的会话名
 memory_store = None
 backfill_on = None  # multiprocessing.Event，父进程置位时 worker 改发整屏快照
 HISTORY_MAX = 300
+preferences = None  # 仅在用户打开偏好窗口时创建，启动时不读统计文件
 
 
 def get_memory():
@@ -224,6 +226,62 @@ def prepare_memory(title, msgs, reply_to=None):
     return {"summary": summary, "relevant": relevant, "voice": voice}
 
 
+def preference_owner(title):
+    app = state.get("app")
+    if not title or not app or title != state.get("chat") or state.get("backfill"):
+        return None
+    chat = chats.get(title)
+    if not chat or not chatapps.is_chat(title, app):
+        return None
+    member = chat.get("target")
+    if chat.get("senders"):
+        if not settings.reply_target() or not member or member not in chat["senders"]:
+            return None
+    elif member:
+        return None
+    return app, title, member or ""
+
+
+def pause_preferences():
+    state["preference_epoch"] = state.get("preference_epoch", 0) + 1
+    if preferences:
+        preferences.pause()
+    job = state.get("job")
+    if job and job.get("style_hint"):
+        state["job"] = None
+        ov.set_busy(False)
+        ov.invalidate_replies()
+        if job["title"] in chats:
+            chats[job["title"]]["result"] = None
+
+
+def open_preferences():
+    from app.preferencewin import PreferenceDialog
+
+    global preferences
+    if preferences is None:
+        preferences = Preferences(settings.data_dir())
+    title = ov.current_chat()
+    owner = preference_owner(title)
+    chat = chats.get(title, {})
+    revision, epoch = chat.get("rev"), state.get("preference_epoch", 0)
+    kind = scenario(list(chat.get("history", [])), owner[2] or None, settings.context()) if owner else ""
+
+    def valid():
+        return (owner and owner == preference_owner(ov.current_chat())
+                and state.get("preference_epoch", 0) == epoch and chats.get(title) is chat
+                and chat.get("rev") == revision)
+
+    choices, action = ov.preference_choices() if owner else ([], None)
+    dialog = PreferenceDialog(preferences, owner, kind, choices, action, valid, ov.win)
+    try:
+        dialog.exec()
+    finally:
+        dialog.deleteLater()
+    if not valid() or not preferences.active:
+        pause_preferences()
+
+
 def maybe_summarize(title):
     """消息一多就自动更新长期记忆，不再等「对方新消息触发分析」才做。
 
@@ -384,6 +442,9 @@ def analyze_bg(job):
             memory = prepare_memory(job["title"], msgs, target)
         if state["job"] is not job:
             return
+        if (job.get("style_hint") and preferences and preferences.active
+                and job["style_activation"] is preferences.activation):
+            memory = dict(memory or {}, voice=job["style_hint"])
         if settings.has_jev_key():
             threading.Thread(target=insight_bg, args=(job,memory), daemon=True).start()
         reply = fast.live(msgs, settings.persona(), deadline=job["deadline"],
@@ -403,6 +464,10 @@ def analyze_bg(job):
 
 def process_replies():
     job = state["job"]
+    if job and job.get("style_hint") and (not preferences or job["style_activation"] is not preferences.activation):
+        state["job"] = job = None
+        ov.set_busy(False)
+        ov.invalidate_replies()
     if job and (state["backfill"] or chat_of(job["title"])["rev"] != job["rev"]):
         state["job"] = job = None
         ov.set_busy(False)
@@ -454,6 +519,9 @@ def process_replies():
             ov.show(value)
         else:
             ov.set_busy(False)
+    if job and job.get("style_hint"):
+        # 同名标题可能再次出现，使用偏好起草的结果不按标题缓存。
+        chat_of(job["title"])["result"] = None
 
 
 def check_update_bg():
@@ -483,6 +551,11 @@ def start_analyze(title, msgs):
     job = dict(title=title, msgs=msgs, rev=chat_of(title)["rev"], target=target,
                keep=settings.context(), deadline=time.monotonic()+fast.BUDGET, answers={})
     state["job"] = job
+    if preferences and preferences.active and not job.get("profile"):
+        owner = preference_owner(title)
+        if owner == preferences.active and owner[2] == (target or ""):
+            job["style_activation"] = preferences.activation
+            job["style_hint"] = preferences.hint(owner, scenario(msgs, target, job["keep"]))
     ov.set_busy(True)
     def begin():
         if state["job"] is job:
@@ -668,6 +741,7 @@ def on_target_change(title, name):
     """用户挑了回复对象：记下来，这个会话里有对方的话就照新对象重跑一次。"""
     chat = chat_of(title)
     chat["target"] = name
+    pause_preferences()
     chat["result"] = None
     ov.invalidate_replies()
     if state.get("backfill"):
@@ -690,6 +764,7 @@ def drain():
         if kind == "nonchat" or (kind in ("chat", "lines", "backfill") and
                                  not chatapps.is_chat(msg[1], state.get("app", "wechat"))):
             state.update(chat="", area=None, job=None)
+            pause_preferences()
             if state.get("backfill"):
                 stop_backfill()
             ov.leave_chat()
@@ -701,6 +776,7 @@ def drain():
             continue
         if kind == "chat":  # 微信切了会话，界面跟过去（用户正浏览别的会话时也跟，微信是准的）
             state["chat"] = msg[1]
+            pause_preferences()
             ov.set_chat(msg[1])
             continue
         if kind == "debug":  # 调试视图的一帧；窗口不在就直接丢掉
@@ -718,6 +794,7 @@ def drain():
             ov.set_capture(True)
             continue
         if kind == "dead":  # 采集彻底停了（微信关了之类），这才是真的要清状态
+            pause_preferences()
             state["area"] = None
             if state.get("backfill"):
                 state["backfill"] = False
@@ -1006,6 +1083,7 @@ if __name__ == "__main__":  # Windows 的 spawn 会让子进程重新执行本�
                  on_language_changed=on_language_changed, on_refresh=refresh_analysis,
                  on_clear_archive=clear_archive, on_delete_archive=delete_archive, on_rebuild=start_rebuild, on_backfill_toggle=set_backfill,
                  result_of=lambda t: chats.get(t, {}).get("result"))
+    ov.bind_preferences(open_preferences)
     # 启动时就把「已经攒够但还没摘要」的存档补上；不依赖微信窗口是否开着/是否有新消息。
     if settings.memory_enabled():
         try:
