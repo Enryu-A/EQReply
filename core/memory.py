@@ -455,14 +455,15 @@ class MemoryStore:
                                if int(m.get("id") or 0) <= int(through_id or 0)})
         else:
             included = sorted({int(x) for x in included_ids})
-        previous = None if rebuild else data.get("summary")
-        data["summary"] = {
-            "text": "" if text is _EMPTY_UPDATE else fit_summary(text),
-            "through_id": max(included) if included else 0,
-            "included_ids": included,
-            "updated_at": _now(),
-        }
-        memory_layers.attach(data, previous, text, removed)
+        previous = data.get("summary")
+        if rebuild and isinstance(text, _RebuiltSummary):
+            if text.card["included_ids"] != included:
+                raise SummaryError("重建期间存档已变化")
+            data["summary"] = dict(text.card, updated_at=_now())
+        else:
+            _apply_summary(data, text, included, None if rebuild else previous, removed)
+        if rebuild:
+            memory_layers.keep_closed(data, previous)
         data["updated_at"] = _now()
         self._write(chat, data)
 
@@ -758,7 +759,8 @@ def build_summary_user(previous_summary: str, messages: list[dict]) -> str:
 
 def summarize_messages(previous_summary: str, messages: list[dict], *, provider: str,
                        model: str | None = None, base_url: str | None = None,
-                       thinking: bool = False, timeout: float = 90, removed=None) -> str:
+                       thinking: bool = False, timeout: float = 90, removed=None,
+                       stored=None, full=False) -> str:
     """调用当前起草模型做一次摘要；出错由调用方决定是否继续用旧摘要。"""
     try:
         from .jev_client import _api_key
@@ -779,7 +781,7 @@ def summarize_messages(previous_summary: str, messages: list[dict], *, provider:
     )
     text = str(content or "").strip()
     text = re.sub(r"^```(?:json|markdown|md|text)?\s*|\s*```$", "", text, flags=re.MULTILINE).strip()
-    return parse_summary(text, previous_summary, removed=removed)
+    return parse_summary(text, previous_summary, removed=removed, stored=stored, full=full)
 
 
 class SummaryError(ValueError):
@@ -867,13 +869,12 @@ def _checked_item(item):
     return item
 
 
-def _remove_numbered(items, numbers):
+def _numbered_keys(items, numbers):
     if (not isinstance(numbers, list)
             or any(type(i) is not int or not 1 <= i <= len(items) for i in numbers)
             or len(set(numbers)) != len(numbers)):
         raise SummaryError("无效的旧记忆编号")
-    removed = {_summary_key(items[i-1]) for i in numbers}
-    return [s for i, s in enumerate(items, 1) if i not in numbers], removed
+    return {_summary_key(items[i-1]) for i in numbers}
 
 
 class _EmptyUpdate(str):
@@ -883,26 +884,34 @@ class _EmptyUpdate(str):
 _EMPTY_UPDATE = _EmptyUpdate()
 
 
-def parse_summary(text, previous="", *, removed=None):
+def parse_summary(text, previous="", *, removed=None, stored=None, full=False):
     """Validate the entire delta before advancing the archive cursor."""
     try:
         card = json.loads(text)
     except (ValueError, RecursionError):
         raise SummaryError("模型未返回完整摘要") from None
-    old, facts = _summary_groups(previous)
+    # previous 是本次提示里的编号表，可能临时带回了移出展示范围的旧条目。
+    # 增量只应用到实际存档，避免仅仅询问旧话题就挤掉原有的展示内容。
+    if stored is None:
+        stored = previous
     if isinstance(card, list) and card:
         # Legacy lists cannot identify obsolete facts. Never infer removal from omission.
         card = dict(pending=[], resolved=[], facts=card)
     if not isinstance(card, dict):
         raise SummaryError("摘要格式错误")
     if set(card) == {"unchanged"} and card["unchanged"] is True:
-        return fit_summary(previous) if previous else _EMPTY_UPDATE
+        return fit_summary(stored) if stored else _EMPTY_UPDATE
     required = {"pending", "resolved", "facts"}
     if (set(card) not in (required, required | {"obsolete"})
             or not all(isinstance(x, list) for x in card.values()) or not any(card.values())):
         raise SummaryError("无效的摘要变更")
-    old, resolved = _remove_numbered(old, card["resolved"])
-    facts, obsolete = _remove_numbered(facts, card.get("obsolete", []))
+    old, facts = _summary_groups(previous)
+    resolved = _numbered_keys(old, card["resolved"])
+    obsolete = _numbered_keys(facts, card.get("obsolete", []))
+    if stored != previous:
+        old, facts = _summary_groups(stored)
+    old = [item for item in old if _summary_key(item) not in resolved]
+    facts = [item for item in facts if _summary_key(item) not in obsolete]
     for field, dest, prefix in (("pending", old, "- [约定] "), ("facts", facts, "- ")):
         for value in card[field]:
             item = _checked_item(value)
@@ -910,12 +919,12 @@ def parse_summary(text, previous="", *, removed=None):
                 raise SummaryError("不能同时删除和保留同一条记忆")
             dest.append(prefix + item)
     pending, facts = _summary_groups("\n".join(old + facts))
+    merged = "\n".join(pending + facts)
+    display = fit_summary(merged) if merged else _EMPTY_UPDATE
     if removed is not None:
         # 只有明确解除或纠正的条目才从起草记忆中排除。不能把预算淘汰误判为取消。
         removed.update(resolved | obsolete)
-    if not pending and not facts:
-        return _EMPTY_UPDATE  # Explicit removal of the last entry.
-    return fit_summary("\n".join(pending + facts))
+    return merged if full and merged else display
 
 
 def _batch_text(value):
@@ -923,17 +932,49 @@ def _batch_text(value):
     return value if value is _EMPTY_UPDATE else fit_summary(value)
 
 
+def _apply_summary(data, text, included, previous, removed):
+    """展示字段限长，分层索引使用同一批已验证的完整条目。"""
+    data["summary"] = {
+        "text": _batch_text(text), "through_id": max(included, default=0),
+        "included_ids": sorted(included), "updated_at": _now(),
+    }
+    memory_layers.attach(data, previous, text, removed)
+
+
+class _RebuiltSummary(str):
+    """兼容返回摘要字符串的旧接口，提交时一并带回各批次积累的分层。"""
+
+    def __new__(cls, card):
+        result = super().__new__(cls, card["text"])
+        result.card = card
+        return result
+
+
+def _summarize_batch(data, chunk, **options):
+    previous = memory_layers.for_update(data, chunk, _terms, fit_summary)
+    removed = set()
+    text = summarize_messages(previous, chunk, removed=removed, full=True,
+                              stored=data["summary"].get("text", ""), **options)
+    return text, removed
+
+
 def rebuild_summary(messages, *, cancelled, **options):
     """Build in memory. Only the caller commits, after all chunks succeed."""
     if not messages:
         raise SummaryError("没有可用的历史消息")
-    summary = ""
+    data = {"messages": [], "summary": {}}
+    included = set()
     for start in range(0, len(messages), SUMMARY_CHUNK):
         if cancelled():
             raise SummaryError("存档已发生变化")
-        summary = _batch_text(summarize_messages(
-            summary, messages[start:start + SUMMARY_CHUNK], **options))
-    return summary
+        chunk = messages[start:start + SUMMARY_CHUNK]
+        text, removed = _summarize_batch(data, chunk, **options)
+        for i, msg in enumerate(chunk, start + 1):
+            row = msg if "id" in msg else dict(msg, id=i)
+            data["messages"].append(row)
+            included.add(row["id"])
+        _apply_summary(data, text, included, data["summary"], removed)
+    return _RebuiltSummary(data["summary"])
 
 
 def ensure_summary(store: MemoryStore, chat: str, *, provider: str, model: str | None = None,
@@ -948,10 +989,8 @@ def ensure_summary(store: MemoryStore, chat: str, *, provider: str, model: str |
     chunks = 0
     while len(un) >= max(1, int(every)) and chunks < max(1, int(max_chunks)):
         chunk = un[:SUMMARY_CHUNK]
-        removed = set()
-        new_summary = summarize_messages(
-            memory_layers.for_update(store.load(chat), SUMMARY_MAX_CHARS), chunk,
-            provider=provider, model=model, base_url=base_url, removed=removed,
+        new_summary, removed = _summarize_batch(
+            store.load(chat), chunk, provider=provider, model=model, base_url=base_url,
             thinking=thinking, timeout=timeout,
         )
         summary = _batch_text(new_summary)
@@ -959,7 +998,7 @@ def ensure_summary(store: MemoryStore, chat: str, *, provider: str, model: str |
         with store.write_lock:
             if revision != store.summary_revision(chat):
                 return ""
-            store.set_summary(chat, summary, included_ids=included, removed=removed)
+            store.set_summary(chat, new_summary, included_ids=included, removed=removed)
         chunks += 1
         un = store.unsummarized(chat)
     return summary

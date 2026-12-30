@@ -102,6 +102,8 @@ def _build(summary, messages, previous=None, removed=()):
             if record["closed"] and prior:
                 hidden = prior.get("superseded", []) + (prior["source_ids"] if prior["source"] == "quote" else [])
                 record["superseded"] = sorted(set(hidden))
+                if prior["source"] == "batch":
+                    record.update(source="batch", source_ids=sorted(set(prior["source_ids"] + record["source_ids"])))
         bucket[key] = record
 
     result = {"version": VERSION}
@@ -147,21 +149,58 @@ def attach(data, previous=None, text=None, removed=()):
         pass  # 派生索引失败不影响原存档写入
 
 
-def for_update(data, budget):
-    """话题切换后仍给模型机会识别取消或完成。只用旧卡剩余的空间，不增加调用。"""
+def keep_closed(data, previous):
+    """整段重建可能直接略过已取消的约定。仅保留仍有来源的失效记录，不继承旧偏好。"""
+    if not previous:
+        return
+    summary, messages = data["summary"], data["messages"]
+    try:
+        old = read(previous, messages)
+        layers = read(summary, messages)
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return
+    covered = _covered(summary, messages)
+    for group in ("facts", "events"):
+        rows = layers.get(group, [])
+        present = {_identity(group, r["text"]) for r in rows}
+        closed = [r for r in old.get(group, []) if r.get("closed")
+                  and _identity(group, r["text"]) not in present
+                  and covered.intersection(r["source_ids"] + r.get("superseded", []))]
+        if closed:
+            if not layers:
+                layers = dict(version=VERSION, facts=[], events=[], recent=[])
+            layers[group] = (closed + rows)[-LIMITS[group]:]
+            summary["layers"] = layers
+
+
+def for_update(data, chunk, terms, fit):
+    """让移出展示摘要的相关记忆重新参与编号。仍优先保证未解除的约定。"""
     summary = data.get("summary") or {}
     text = str(summary.get("text") or "").strip()
     try:
-        events = read(summary, data["messages"]).get("events", [])
+        layers = read(summary, data["messages"])
     except (ValueError, KeyError, TypeError, AttributeError):
         return text
-    for row in reversed(events):
-        if event_state(row) != "有效" or row["text"] in text:
-            continue
-        line = "- [事件] " + row["text"]
-        if len(text) + 1 + len(line) <= budget:
-            text = (text + "\n" + line).strip()
-    return text
+    query = terms(" ".join(str(m.get("text") or "") for m in chunk))
+    present = {_key(_classify(line)[1]) for line in text.splitlines()}
+    related = []
+    for group, label in (("events", "事件"), ("facts", "事实")):
+        for row in layers.get(group, []):
+            key = _key(row["text"])
+            if event_state(row) != "有效" or key in present:
+                continue
+            overlap = len(query & terms(row["text"]))
+            line = f"- [{label}] {row['text']}"
+            if overlap:
+                related.append((overlap, line))
+            elif group == "events":
+                expanded = (text + "\n" + line).strip()
+                if fit(expanded) == expanded:
+                    text = expanded
+            present.add(key)
+    # fit 保留全部约定和尾部的完整条目。解析增量时复用同一份文字和编号。
+    related.sort(key=lambda item: item[0])
+    return fit("\n".join([text] + [line for _, line in related])) if related else text
 
 
 def describe(data, group):
@@ -192,6 +231,7 @@ def select(data, query, hits, *, budget, terms, format_hits, today=None):
         layers = None
     query_terms = terms(" ".join(query))
     candidates, excluded, inactive = [], set(), set()
+    inactive_batches = []
     if layers is None:
         for line in str(summary.get("text") or "").splitlines():
             candidates.append((0, "legacy", line, []))
@@ -204,6 +244,8 @@ def select(data, query, hits, *, budget, terms, format_hits, today=None):
                     excluded.update(ids)
                     excluded.update(row.get("superseded", []))
                     inactive.add(_identity(group, text))
+                    if row["source"] == "batch":
+                        inactive_batches.append((set(row["source_ids"]), terms(text)))
                     continue
                 overlap = len(query_terms & terms(text))
                 if group == "recent" and query_terms and not overlap:
@@ -229,6 +271,10 @@ def select(data, query, hits, *, budget, terms, format_hits, today=None):
             continue  # 检索时切了会话、删除了消息或 OCR 校对更改了原文
         text = hit.get("text") or ""
         if hit.get("id") in excluded or _identity("events", text) in inactive or _key(text) in seen:
+            continue
+        # 摘要改写过原文时只过滤来源批次内的相关命中，不能屏蔽同批无关消息。
+        if any(hit["id"] in ids and (len(ids) == 1 or words & terms(text))
+               for ids, words in inactive_batches):
             continue
         line = format_hits([hit])[0]
         size = len(line) + bool(picked or history)

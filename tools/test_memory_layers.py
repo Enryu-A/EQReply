@@ -2,6 +2,7 @@
 from datetime import date
 import json
 from pathlib import Path
+import re
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -20,6 +21,133 @@ class LayerTests(unittest.TestCase):
         self.store.append(self.chat, [("her", t) for t in texts])
         self.store.set_summary(self.chat, "\n".join(lines), through_id=9999)
         return self.store.load(self.chat)["summary"]["layers"]
+
+    def update(self, messages, **delta):
+        self.store.append(self.chat, [("her", t) for t in messages])
+        response = json.dumps(dict({"pending": [], "resolved": [], "facts": []}, **delta))
+        with patch("core.jev_client._api_key", return_value="offline"), \
+                patch("core.llm.chat", return_value=response) as model:
+            memory.ensure_summary(self.store, self.chat, provider="custom_openai", every=1)
+        model.assert_called_once()
+        return model.call_args.args[5][0]
+
+    def rebuild(self, *responses, size=1):
+        import main
+        messages = self.store.load(self.chat)["messages"]
+        with patch.object(memory, "SUMMARY_CHUNK", size), \
+                patch("core.jev_client._api_key", return_value="offline"), \
+                patch("core.llm.chat", side_effect=[json.dumps(r) for r in responses]) as model:
+            text = memory.rebuild_summary(messages, provider="custom_openai", cancelled=lambda: False)
+        self.assertEqual(model.call_count, len(responses))
+        with patch.object(main, "memory_store", self.store):
+            main.finish_rebuild(self.chat, (text, messages, lambda: False,
+                                           lambda _, status: self.assertEqual(status, "摘要已重建")))
+
+    def test_rebuild_retains_resolution_across_chunks_and_retrieval(self):
+        import main
+        meeting = "周六在图书馆见面。"
+        self.store.append(self.chat, [("her", s) for s in (meeting, "取消吧。", "最近在看展。")])
+        self.rebuild(dict(pending=[meeting], resolved=[], facts=[]),
+                     dict(pending=[], resolved=[1], facts=[]), ["[近期] 最近在看展。"])
+        hits = self.store.retrieve(self.chat, ["图书馆"])
+        self.assertEqual([m["id"] for m in hits], [1])  # 原文仍然在
+        with patch.object(main, "memory_store", self.store), \
+                patch.multiple(main.settings, memory_enabled=lambda: True, semantic_enabled=lambda: False,
+                               context=lambda: 1, retrieval_top_k=lambda: 5), \
+                patch.object(main, "voice_profile", return_value=""):
+            self.assertIsNone(main.prepare_memory(self.chat, [("her", "图书馆？")]))
+        self.assertIn("已结束", memory_layers.describe(self.store.load(self.chat), "events"))
+
+    def test_rebuild_of_last_cancellation_commits_empty_display(self):
+        meeting = "周日开会。"
+        self.save(["- [约定] " + meeting], meeting)
+        self.store.append(self.chat, [("her", "不开了。")])
+        self.rebuild(dict(pending=[meeting], resolved=[], facts=[]),
+                     dict(pending=[], resolved=[1], facts=[]))
+        self.assertEqual(self.store.get_summary(self.chat), "")
+        self.assertFalse(self.store.unsummarized(self.chat))
+        hits = self.store.retrieve(self.chat, ["开会"])
+        self.assertEqual(self.store.reply_memory(self.chat, ["开会"], hits), ("", []))
+
+    def test_paraphrased_cancellation_keeps_unrelated_hits_in_same_batch(self):
+        self.update(["周六我们在图书馆碰个面吧。", "今晚做炒饭。"], pending=["双方约好周六在图书馆见面。"])
+        self.update(["取消吧。"], resolved=[1])
+        self.update(["天气晴朗。"], facts=["[近期] 天气晴朗。"])
+        for rebuilt in (False, True):
+            if rebuilt:
+                # 同批重新整理时，模型可能只写当前话题。
+                self.rebuild(["[近期] 天气晴朗。"], size=10)
+            with self.subTest(rebuilt=rebuilt):
+                hits = self.store.load(self.chat)["messages"][:2]
+                summary, history = self.store.reply_memory(self.chat, ["图书馆"], hits)
+                self.assertNotIn("图书馆", summary + "".join(history))
+                self.assertIn("炒饭", "".join(history))
+
+    def test_displaced_fact_can_be_corrected_by_its_prompt_number(self):
+        self.update(["我喜欢喝红茶。"], facts=["[事实] 对方喜欢红茶。"])
+        topics = [f"[近期] 话题{i} ".ljust(56, "甲") + "。" for i in range(22)]
+        self.update(["别的话题。"], facts=topics)
+        self.assertNotIn("红茶", self.store.get_summary(self.chat))
+        self.store.append(self.chat, [("her", "现在改喝绿茶，不再喝红茶。")])
+
+        def correct(*args, **kwargs):
+            prompt = args[5][0].split("新增聊天记录")[0]
+            match = re.search(r"(?m)^(\d+)\. - \[事实\] 对方喜欢红茶。$", prompt)
+            self.assertIsNotNone(match)
+            return json.dumps(dict(pending=[], resolved=[], obsolete=[int(match[1])],
+                                   facts=["[事实] 对方改喝绿茶。"]))
+
+        with patch("core.jev_client._api_key", return_value="offline"), \
+                patch("core.llm.chat", side_effect=correct) as model:
+            memory.ensure_summary(self.store, self.chat, provider="custom_openai", every=1)
+        model.assert_called_once()
+        summary, history = self.store.reply_memory(self.chat, ["红茶"], self.store.load(self.chat)["messages"][:1])
+        self.assertIn("绿茶", summary)
+        self.assertNotIn("红茶", summary + "".join(history))
+        self.assertIn("已失效", memory_layers.describe(self.store.load(self.chat), "facts"))
+        self.assertLessEqual(len(self.store.get_summary(self.chat)), memory.SUMMARY_MAX_CHARS)
+        self.rebuild(["[事实] 对方改喝绿茶。"], size=10)
+        hits = self.store.load(self.chat)["messages"][:1]
+        self.assertEqual(self.store.reply_memory(self.chat, ["红茶"], hits), ("- [长期事实] 对方改喝绿茶。", []))
+
+    def test_numbering_a_displaced_fact_does_not_change_an_unchanged_card(self):
+        self.update(["我爱红茶。"], pending=["周末一起吃饭。"], facts=["[事实] 偏好红茶。"])
+        self.update(["讨论计划。"], facts=[f"[近期] 话题{i} ".ljust(55, "甲") + "。" for i in range(24)])
+        before = self.store.get_summary(self.chat)
+        self.assertNotIn("红茶", before)
+        self.store.append(self.chat, [("her", "红茶买哪种？")])
+        with patch("core.jev_client._api_key", return_value="offline"), \
+                patch("core.llm.chat", return_value='{"unchanged":true}') as model:
+            memory.ensure_summary(self.store, self.chat, provider="custom_openai", every=1)
+        prompt = model.call_args.args[5][0]
+        self.assertIn("1. - [约定] 周末一起吃饭。", prompt)
+        self.assertIn("- [事实] 偏好红茶。", prompt)
+        self.assertEqual(self.store.get_summary(self.chat), before)
+
+    def test_new_confirmation_after_cancellation_remains_active(self):
+        event = "周末在图书馆见面。"
+        self.update([event], pending=[event])
+        self.update(["临时有事，先取消。"], resolved=[1])
+        self.update(["重新约好了，" + event], pending=[event])
+        self.rebuild(dict(pending=[event], resolved=[], facts=[]),
+                     dict(pending=[], resolved=[1], facts=[]),
+                     dict(pending=[event], resolved=[], facts=[]))
+        hits = self.store.retrieve(self.chat, ["图书馆"])
+        self.assertEqual(self.store.reply_memory(self.chat, ["图书馆"], hits), ("- [重要事件] " + event, []))
+
+    def test_same_batch_facts_survive_display_limit_in_both_update_paths(self):
+        tea = "[事实] 对方喜欢红茶。"
+        topics = [f"[近期] 讨论第{i}项 ".ljust(56, "甲") + "。" for i in range(21)]
+        self.update(["我喜欢红茶。"], facts=[tea, *topics])
+        for rebuilt in (False, True):
+            if rebuilt:
+                self.rebuild([tea, *topics])
+            with self.subTest(rebuilt=rebuilt):
+                data = self.store.load(self.chat)
+                self.assertNotIn("红茶", data["summary"]["text"])
+                self.assertLessEqual(len(data["summary"]["text"]), memory.SUMMARY_MAX_CHARS)
+                self.assertIn("红茶", self.store.reply_memory(self.chat, ["喝什么"])[0])
+                self.assertEqual(data["summary"]["layers"]["facts"][0]["source_ids"], [1])
 
     def test_topic_changes_preserve_facts_and_events(self):
         tea, meeting = "我喜欢红茶。", "2032年3月8日在图书馆见面。"

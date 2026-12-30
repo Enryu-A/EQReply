@@ -542,7 +542,7 @@ def finish_rebuild(title, info):
         with store.write_lock:
             if cancelled() or store.load(title)["messages"][:len(messages)] != messages:
                 status = "存档或设置已变化，未替换摘要。"
-            elif text:
+            elif text is not None:
                 store.set_summary(title, text, included_ids=[m["id"] for m in messages], rebuild=True)
                 status = "摘要已重建"
     except (OSError, ValueError, KeyError):
