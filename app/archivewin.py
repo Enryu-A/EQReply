@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
-"""「查看聊天存档」只读窗口：按会话看 OCR 存档、长期记忆摘要，支持本地文字搜索。
+"""「查看聊天存档」管理窗口：按会话看 OCR 存档、长期记忆摘要，支持本地文字搜索。
 
-只读 data/archive/ 里的内容，不碰微信、不调模型、不发消息。
+只管理本地存档，不碰微信、不调模型、不发消息。
 """
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (
     QComboBox, QDialog, QHBoxLayout, QLabel, QLineEdit, QPlainTextEdit,
-    QPushButton, QVBoxLayout, QWidget,
+    QMessageBox, QPushButton, QVBoxLayout, QWidget,
 )
 
 _INK = "#223329"
@@ -36,11 +36,12 @@ def format_message(m: dict) -> str:
 
 
 class ArchiveWindow(QDialog):
-    def __init__(self, store, parent=None):
+    def __init__(self, store, parent=None, *, on_delete=None):
+        self.on_delete = on_delete
         super().__init__(parent)
         self.store = store
         self._data = None
-        self.setWindowTitle("聊天存档 · JevChat")
+        self.setWindowTitle("聊天存档 · 高情商回复")
         self.resize(600, 640)
         self.setMinimumSize(420, 420)
         self.setStyleSheet(
@@ -67,7 +68,7 @@ class ArchiveWindow(QDialog):
         title.setFont(f)
         root.addWidget(title)
         hint = QLabel(
-            "只读查看本机 OCR 存档和长期记忆摘要；搜索只在本机做，不会把存档发给模型。\n"
+            "查看本机 OCR 存档和长期记忆摘要；搜索只在本机做，不会把存档发给模型。\n"
             "时间取微信聊天界面的时间线；~ 是按相邻时间线近似，标「录入」的是旧存档/没赶时间线的时间。"
         )
         hint.setWordWrap(True)
@@ -107,6 +108,11 @@ class ArchiveWindow(QDialog):
         self.countLabel = QLabel("")
         self.countLabel.setStyleSheet(f"color: {_MUTED};")
         foot.addWidget(self.countLabel, 1)
+        self.deleteButton = QPushButton("删除当前会话")
+        self.deleteButton.setAutoDefault(False)
+        self.deleteButton.setStyleSheet("QPushButton {color:#b42318;} QPushButton:hover {background:#fff1ef; border-color:#efaaa3;} QPushButton:disabled {color:#a5aaa7;}")
+        self.deleteButton.clicked.connect(self.delete_current)
+        foot.addWidget(self.deleteButton)
         close = QPushButton("关闭")
         close.setObjectName("primary")
         close.clicked.connect(self.close)
@@ -114,13 +120,41 @@ class ArchiveWindow(QDialog):
         root.addLayout(foot)
         self.refresh()
 
+    def delete_current(self):
+        chat = self.chatBox.currentData()
+        if not chat or not self.on_delete:
+            return
+        count = len(self.store.load(chat).get("messages") or [])
+        box = QMessageBox(self)
+        box.setWindowTitle("删除当前会话")
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setTextFormat(Qt.TextFormat.PlainText)
+        box.setText(f"删除「{chat}」的全部 {count} 条本地消息？")
+        box.setInformativeText("同时删除该会话的摘要和检索缓存，无法撤销。微信里的消息不受影响。继续采集时，屏幕上的消息可能再次存档。")
+        cancel = box.addButton("取消", QMessageBox.ButtonRole.RejectRole)
+        remove = box.addButton("确认删除", QMessageBox.ButtonRole.DestructiveRole)
+        box.setDefaultButton(cancel)
+        box.setEscapeButton(cancel)
+        box.exec()
+        if box.clickedButton() != remove:
+            return
+        try:
+            self.on_delete(chat, count)
+        except (OSError, RuntimeError) as exc:
+            QMessageBox.warning(self, "未完成删除", str(exc))
+        self.refresh()
+
     def refresh(self):
-        current = self.chatBox.currentText()
+        current = self.chatBox.currentData()
         chats = self.store.list_chats()
+        self.deleteButton.setEnabled(bool(chats and self.on_delete))
         self.chatBox.blockSignals(True)
         self.chatBox.clear()
         for item in chats:
             self.chatBox.addItem(f"{item['chat']} · {item['count']} 条", item["chat"])
+        idx = self.chatBox.findData(current) if current else -1
+        if chats:
+            self.chatBox.setCurrentIndex(max(0, idx))
         self.chatBox.blockSignals(False)
         if not chats:
             self._data = None
@@ -128,10 +162,6 @@ class ArchiveWindow(QDialog):
             self.text.setPlainText("还没有本地聊天存档。\n收到消息或补录历史后，这里会出现记录。")
             self.countLabel.setText("0 条")
             return
-        idx = self.chatBox.findData(current)
-        if idx < 0:
-            idx = 0
-        self.chatBox.setCurrentIndex(idx)
         self._show_chat()
 
     def _show_chat(self, *_args):

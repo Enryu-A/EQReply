@@ -7,7 +7,7 @@ import main
 
 class ToneTests(unittest.TestCase):
     def test_tones(self):
-        msgs = [('her','你最近在哪里发财')]
+        msgs = [('her','老同学，在哪发财呢')]
         for raw in ['{"low":"没","medium":"打工","high":"等你带我"}',
                     '["等你带我","打工","没"]']:
             result=fast.finish(msgs,None,raw)

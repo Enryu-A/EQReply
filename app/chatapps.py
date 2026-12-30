@@ -6,6 +6,8 @@ The pixel rules stay where they were proven (see ocr.who_said); this file only n
 """
 from __future__ import annotations
 
+import re
+import unicodedata
 from dataclasses import dataclass
 from typing import Callable
 
@@ -61,6 +63,27 @@ DEFAULT = WECHAT
 
 def by_exe(exe: str) -> ChatApp | None:
     return next((a for a in APPS.values() if exe in a.exes), None)
+
+
+# Only whole system titles. Names like “微信开发群” are valid conversations.
+_SYSTEM_PAGES = frozenset("""
+微信 wechat weixin 当前会话 服务号 服务号消息 订阅号 订阅号消息 公众号
+公众号消息 服务通知 微信团队 微信支付 支付通知 腾讯服务通知 微信运动
+通讯录 新的朋友 朋友权限 群聊 标签 收藏 朋友圈 视频号 小程序
+搜一搜 搜索 聊天记录 聊天信息 发现 看一看 设置 消息管理
+折叠的群聊 微信安全中心 微信公开课
+服务號 訂閱號 訂閱號消息 服務號 服務通知 微信團隊 通訊錄
+subscriptions serviceaccounts servicenotifications officialaccounts
+""".split())
+
+
+def is_chat(title, app_key="wechat"):
+    if app_key != "wechat":
+        return bool(title)
+    text = unicodedata.normalize("NFKC",title or "").casefold()
+    text = re.sub(r"[\s\u200b\ufeff]+","",text)
+    text = re.sub(r"^(?:\(\d+\+?\)|\[\d+\+?\])|(?:\(\d+\+?\)|\[\d+\+?\])$","",text)
+    return bool(text.strip("·.…-_=+|:")) and text not in _SYSTEM_PAGES
 
 
 def get(key: str | None) -> ChatApp:

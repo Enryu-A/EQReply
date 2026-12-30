@@ -66,30 +66,40 @@ def run(q, hwnd, enabled, debug_on, app_key=None, backfill_on=None):
             full = cap.settled()
             if full is not None:
                 reader, lines = None, []  # 调试视图要用，消息区没认出来时就是空的
-                area = chat_area(full)  # 每次停稳都重算：拖完窗口微信布局会晚一拍才铺好，只按尺寸变化算一次会锁死
-                if area is None:
+                wechat = app.key == "wechat"
+                area = chat_area(full, require_input=wechat)
+                name = ""
+                if area is not None:
+                    x0, y0, x1, y1, bg, y_pane = area
+                    crop = full[y_pane:y0, x0:x1]
+                    if head is not None and np.array_equal(crop, head):
+                        name = title
+                    else:
+                        try:
+                            raw = read_title(crop, app) if crop.size else ""
+                        except Exception:
+                            _err(q)
+                            raw = ""
+                        if not wechat:
+                            raw = raw or title or "当前会话"
+                        if chatapps.is_chat(raw, app.key):
+                            name = next((k for k in readers if similar(k, raw)), raw)
+                            head = crop.copy()
+                if not name:
                     if not warned:
-                        q.put(("status", "消息区认不出来（窗口太小？）"))
+                        q.put(("nonchat",))
                         warned = True
+                    title, head, last_area, last_backfill_sig = "", None, None, None
                 else:
                     warned = False
-                    cap.area = area  # 采集线程拿它做 diff
-                    x0, y0, x1, y1, bg, y_pane = area
+                    cap.area = area
                     rect = (x0, y0, x1, y1)
                     if rect != last_area:
                         q.put(("area", rect))
                         last_area = rect
-                    crop = full[y_pane:y0, x0:x1]  # 头部：会话名在这里
-                    if head is None or not np.array_equal(crop, head):  # 名字没动就别白跑一次 OCR
-                        head = crop
-                        name = read_title(crop, app)
-                        # OCR 抖一下（「小分队」↔「小分认」）不能分裂出一个新会话
-                        name = next((k for k in readers if similar(k, name)), name) if name else ""
-                        # ponytail: 认不出就沿用上次；开头就认不出给个占位名，总比把消息全丢了强
-                        name = name or title or "当前会话"
-                        if name != title:
-                            title = name
-                            q.put(("chat", title))
+                    if name != title:
+                        title = name
+                        q.put(("chat", title))
                     reader = readers.setdefault(title, Reader(app))
                     backfilling = backfill_on is not None and backfill_on.is_set()
                     if backfilling:

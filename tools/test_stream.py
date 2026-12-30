@@ -33,12 +33,12 @@ class StreamTests(unittest.TestCase):
     def test_cancel(self):
         self.assertEqual(self.stream(True),("",[]))
 
-    def route(self,status,enabled=True,seconds=4):
+    def route(self,status,seconds=4):
         err=Exception()
         err.status=status
         with patch.object(fast,"generate",side_effect=[err,"ok"]) as gen:
             try:
-                fast.live([], "", deadline=time.monotonic()+seconds,backup=enabled,
+                fast.live([], "", deadline=time.monotonic()+seconds,
                           publish=Mock(),stale=lambda:False,provider="custom_openai",
                           base_url="https://developer.amd.com.cn/radeon/api/v1",
                           model="Qwen3.8-Flash-Next")
@@ -46,11 +46,10 @@ class StreamTests(unittest.TestCase):
                 self.assertIs(e,err)
             return [c.kwargs["model"] for c in gen.call_args_list]
 
-    def test_backup(self):
-        self.assertEqual(self.route(503),["Qwen3.8-Flash-Next","Gemma-4-31B-IT"])
+    def test_no_backup(self):
+        self.assertEqual(self.route(503),["Qwen3.8-Flash-Next"])
 
     def test_single(self):
         for status in [401,403,429,None]:
             self.assertEqual(len(self.route(status)),1)
-        self.assertEqual(len(self.route(503,False)),1)
         self.assertEqual(len(self.route(503,seconds=1)),1)

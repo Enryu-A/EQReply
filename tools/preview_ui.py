@@ -148,7 +148,7 @@ def main() -> int:
                            draft_provider_text=None, llm_key_text=None, draft_model_text=None,
                            draft_base_url_text=None, reply_target_on=None, thinking_on=None,
                            check_update_on=None, debug_view_on=None, lang_text=None,
-                           memory_enabled_on=None):
+                           memory_enabled_on=None, semantic_enabled_on=None, backfill_pages_n=None):
         """跟 app.settings.save 同一套参数：None = 保留，空串 = 清掉；只改内存。"""
         if persona_text is not None:
             demo_settings["persona"] = persona_text
@@ -182,10 +182,14 @@ def main() -> int:
                 "gemini": ["gemini-demo-pro", "gemini-demo-flash"]}.get(
             protocol, ["deepseek-flash", "deepseek-reasoner", "demo-model-a", "demo-model-b"])
 
+    from tempfile import TemporaryDirectory
     # 在创建 Overlay 前替换设置接口，整个事件循环期间都保持隔离。
-    with patch("core.jev_client.list_models", fake_jev_models), patch(
+    with TemporaryDirectory() as preview_data, patch("core.jev_client.list_models", fake_jev_models), patch(
             "core.llm.list_models", fake_llm_models), patch.multiple(
         settings,
+        data_dir=lambda: preview_data,
+        semantic_enabled=lambda: True,
+        backfill_pages=lambda: 20,
         has_key=lambda: bool(demo_settings["jev_key"]),
         has_jev_key=lambda: bool(demo_settings["jev_key"]),
         has_llm_key=lambda: bool(demo_settings["llm_key"]),

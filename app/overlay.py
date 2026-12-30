@@ -10,7 +10,7 @@ from PySide6.QtCore import QObject, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QPainter, QPalette
 from PySide6.QtWidgets import (
     QApplication, QFrame, QHBoxLayout, QPushButton, QSizeGrip, QSizePolicy,
-    QStackedWidget, QVBoxLayout, QWidget,
+    QDialog, QStackedWidget, QVBoxLayout, QWidget,
 )
 from qfluentwidgets import (
     BodyLabel, CardWidget, CheckBox, ComboBox, EditableComboBox, FluentIcon as FIF,
@@ -268,7 +268,7 @@ class _ReplyCard(_Surface):
 class Overlay:
     def __init__(self, on_fill, on_toggle_capture=None, on_target_change=None, result_of=None,
                  on_toggle_debug=None, on_language_changed=None, on_refresh=None,
-                 on_clear_archive=None, on_backfill_toggle=None):
+                 on_clear_archive=None, on_backfill_toggle=None, on_delete_archive=None):
         """result_of(会话名) → 那个会话上次的结果或 None；切着看别的会话时用它把旧结果放回来。
         on_target_change(会话名, 人名) → 用户在群里挑了回复对象。
         on_toggle_debug(开不开) → 开关调试视图那个独立窗口。
@@ -291,6 +291,7 @@ class Overlay:
         self.on_language_changed = on_language_changed
         self.on_refresh = on_refresh
         self.on_clear_archive = on_clear_archive
+        self.on_delete_archive = on_delete_archive
         self.on_backfill_toggle = on_backfill_toggle
         self._backfilling = False
         self.result_of = result_of
@@ -644,17 +645,28 @@ class Overlay:
         box.addWidget(self.languageOverrideHint)
         body.addWidget(language)
 
-        body.addWidget(_tlabel("调整人设，配置判断和起草用的两个模型。", 13, _MUTED))
+        persona = _Surface(accent=True)
+        row = QHBoxLayout(persona)
+        row.setContentsMargins(18, 14, 18, 14)
+        row.addWidget(_tlabel("我的人设", 16, _INK, True), 1)
+        self.personaButton = bind(PrimaryPushButton(""), "修改人设")
+        self.personaButton.clicked.connect(self._edit_persona)
+        row.addWidget(self.personaButton)
+        body.addWidget(persona)
 
-        # 我的人设：整张卡浅绿强调，多行编辑器占满宽度；留空不报错，计数超 6000 只提示不拦保存
-        persona, box = self._section("我的人设", accent=True, badge=("建议 800–3000 字", _ACCENT, "#ffffff"))
-        box.addWidget(_tlabel(
-            "你是什么样的人、平时怎么说话、怎么接梗、认真时怎样、绝不会说什么。"
-            "写得越具体，候选越像你；留空也可以，会照着你最近的消息模仿。", 12, _INK_SOFT))
+        self.personaDialog = QDialog(self.win)
+        bind(self.personaDialog, "修改你的人设", "setWindowTitle")
+        self.personaDialog.setModal(True)
+        self.personaDialog.resize(430, 406)
+        self.personaDialog.setStyleSheet("QDialog {background: #f5f8f6;}")
+        box = QVBoxLayout(self.personaDialog)
+        box.setContentsMargins(20, 18, 20, 18)
+        box.setSpacing(12)
+        box.addWidget(_tlabel("我的人设", 17, _INK, True))
         self.personaEdit = PlainTextEdit()
         bind(self.personaEdit, PERSONA_PLACEHOLDER, "setPlaceholderText")
         bind(self.personaEdit, "我的人设", "setAccessibleName")
-        self.personaEdit.setFixedHeight(240)
+        self.personaEdit.setMinimumHeight(150)
         _style_persona_editor(self.personaEdit)
         self.personaEdit.textChanged.connect(self._update_persona_count)
         box.addWidget(self.personaEdit)
@@ -665,8 +677,18 @@ class Overlay:
         count_row.addWidget(self.personaCount, 1)
         count_row.addWidget(_tlabel("留空也可以", 11, _MUTED))
         box.addLayout(count_row)
-        box.addWidget(_tlabel("人设和场景备注会随请求发给 Jev 和起草模型，只存在本地 config.json。", 11, _MUTED))
-        body.addWidget(persona)
+        self.personaError = _tlabel("保存失败，请检查配置文件是否可写后重试。", 12, "#b42318")
+        box.addWidget(self.personaError)
+        buttons = QHBoxLayout()
+        buttons.addStretch()
+        cancel = bind(PushButton(""), "取消")
+        cancel.clicked.connect(self.personaDialog.reject)
+        buttons.addWidget(cancel)
+        self.savePersona = bind(PrimaryPushButton(""), "保存人设")
+        self.savePersona.clicked.connect(self._save_persona)
+        buttons.addWidget(self.savePersona)
+        box.addLayout(buttons)
+        self.personaDialog.finished.connect(lambda _: self.personaEdit.clear())
 
         preference, box = self._section("回复偏好")
         note_label = _tlabel("对象 / 场景备注（可选）", 13)
@@ -676,18 +698,16 @@ class Overlay:
         bind(self.contextNoteEdit, "对象 / 场景备注（可选）", "setAccessibleName")
         note_label.setBuddy(self.contextNoteEdit)
         box.addWidget(self.contextNoteEdit)
-        box.addWidget(self._hint("只作上下文帮 Jev 判断对方在认真还是玩梗，不决定语气；语气由人设决定。"))
         context_label = _tlabel("参考上下文", 13)
-        box.addWidget(context_label)
+        context_row = QHBoxLayout()
+        context_row.addWidget(context_label, 1)
         self.contextBox = SpinBox()
         self.contextBox.setRange(3, 30)
         self.contextBox.setValue(20)
         bind(self.contextBox, "参考的最近消息条数", "setAccessibleName")
         context_label.setBuddy(self.contextBox)
-        box.addWidget(self.contextBox)
-        box.addWidget(self._hint(
-            "生成和判断时看最近这么多条消息，默认 20。太少会丢上下文，太多会稀释重点；窗口尽量多显示几条消息。"
-        ))
+        context_row.addWidget(self.contextBox)
+        box.addLayout(context_row)
         target_row = QHBoxLayout()
         target_row.addWidget(_tlabel("群聊指定回复对象", 13), 1)
         self.targetSwitch = SwitchButton()
@@ -696,33 +716,6 @@ class Overlay:
         bind(self.targetSwitch, "群聊指定回复对象", "setAccessibleName")
         target_row.addWidget(self.targetSwitch)
         box.addLayout(target_row)
-        box.addWidget(self._hint(
-            "在群聊中选择回复对象，按对方的消息生成建议。填入时可加上 @昵称，仅显示文字，不触发微信的 @ 提醒。"
-        ))
-        update_row = QHBoxLayout()
-        update_row.addWidget(_tlabel("启动时检查更新", 13), 1)
-        self.updateSwitch = SwitchButton()
-        bind(self.updateSwitch, "开", "setOnText")
-        bind(self.updateSwitch, "关", "setOffText")
-        bind(self.updateSwitch, "启动时检查更新", "setAccessibleName")
-        update_row.addWidget(self.updateSwitch)
-        box.addLayout(update_row)
-        box.addWidget(self._hint(
-            "只向 GitHub 查最新版本号，不发送任何数据。国内访问 GitHub 慢的话关掉也行。"
-        ))
-        debug_row = QHBoxLayout()
-        debug_row.addWidget(_tlabel("调试视图", 13), 1)
-        self.debugSwitch = SwitchButton()
-        bind(self.debugSwitch, "开", "setOnText")
-        bind(self.debugSwitch, "关", "setOffText")
-        bind(self.debugSwitch, "调试视图", "setAccessibleName")
-        self.debugSwitch.checkedChanged.connect(self._debug_toggled)  # 这个开关立刻生效，不等「保存设置」
-        debug_row.addWidget(self.debugSwitch)
-        box.addLayout(debug_row)
-        box.addWidget(self._hint(
-            "另开一个窗口实时显示截到的画面和识别框：绿 = 我、蓝 = 对方、灰 = 过滤掉的灰字、"
-            "红 = 当成图片丢掉、黄 = 小字丢掉。只在内存里画，不存图。"
-        ))
         body.addWidget(preference)
 
         # 长期记忆（v0.3）：本地存档 + 滚动摘要 + 相关历史检索。默认开；关掉退回只带最近 context 条。
@@ -754,7 +747,7 @@ class Overlay:
         view_row = QHBoxLayout()
         view_row.addWidget(_tlabel("查看聊天存档", 13), 1)
         self.viewArchiveButton = bind(PushButton(FIF.HISTORY, ""), "查看聊天存档")
-        bind(self.viewArchiveButton, "只读查看本机的聊天存档和长期记忆摘要，可按文字搜索", "setToolTip")
+        bind(self.viewArchiveButton, "查看本机存档、搜索消息或删除单个会话", "setToolTip")
         self.viewArchiveButton.clicked.connect(self._open_archive)
         view_row.addWidget(self.viewArchiveButton)
         box.addLayout(view_row)
@@ -793,13 +786,6 @@ class Overlay:
             "写那三条候选。OpenAI / Anthropic / Gemini 三种接口都走各自官方 SDK。"
             "默认 DeepSeek 官网直连，国内最快。"
         ))
-        backup_row = QHBoxLayout()
-        backup_row.addWidget(_tlabel("主模型故障时启用备用模型", 13), 1)
-        self.backupSwitch = SwitchButton()
-        self.backupSwitch.setAccessibleName("启用备用模型")
-        backup_row.addWidget(self.backupSwitch)
-        box.addLayout(backup_row)
-        box.addWidget(self._hint(lambda: T("仅限 AMD 的 Qwen3.8-Flash-Next。服务故障时会向同一接口再请求一次 Gemma，可能额外计费。")))
         think_row = QHBoxLayout()
         think_row.addWidget(_tlabel("后台摘要与校对开启思考模式", 13), 1)
         self.thinkingSwitch = SwitchButton()
@@ -813,6 +799,25 @@ class Overlay:
             .format(providers=" / ".join(providers.THINKING))
         ))
         body.addWidget(models)
+        system, box = self._section("系统设置")
+        update_row = QHBoxLayout()
+        update_row.addWidget(_tlabel("启动时检查更新", 13), 1)
+        self.updateSwitch = SwitchButton()
+        bind(self.updateSwitch, "开", "setOnText")
+        bind(self.updateSwitch, "关", "setOffText")
+        bind(self.updateSwitch, "启动时检查更新", "setAccessibleName")
+        update_row.addWidget(self.updateSwitch)
+        box.addLayout(update_row)
+        debug_row = QHBoxLayout()
+        debug_row.addWidget(_tlabel("调试视图", 13), 1)
+        self.debugSwitch = SwitchButton()
+        bind(self.debugSwitch, "开", "setOnText")
+        bind(self.debugSwitch, "关", "setOffText")
+        bind(self.debugSwitch, "调试视图", "setAccessibleName")
+        self.debugSwitch.checkedChanged.connect(self._debug_toggled)  # 这个开关立刻生效，不等「保存设置」
+        debug_row.addWidget(self.debugSwitch)
+        box.addLayout(debug_row)
+        body.addWidget(system)
         self.settingsFeedback = _label("", 13, _ACCENT)
         self.settingsFeedback.hide()
         body.addWidget(self.settingsFeedback)
@@ -1031,6 +1036,22 @@ class Overlay:
         self._refresh_chips()         # 首页的人设/上下文胶囊跟着换语言
         self._refresh_history_text()
 
+    def _edit_persona(self):
+        self.personaError.hide()
+        self.personaEdit.setPlainText(settings.persona())
+        self._update_persona_count()
+        self.personaDialog.open()
+        self.personaEdit.setFocus()
+
+    def _save_persona(self):
+        try:
+            settings.save(persona_text=self.personaEdit.toPlainText().strip())
+        except Exception:
+            self.personaError.show()
+            return
+        self.personaDialog.accept()
+        self._refresh_chips()
+
     def _update_persona_count(self):
         """人设编辑器下面的字数：超过 6000 字变红提示会截断；不拦保存（核心会截断）。"""
         count = len(self.personaEdit.toPlainText())
@@ -1056,16 +1077,13 @@ class Overlay:
 
     def _load_settings(self):
         self._load_language()
-        self.personaEdit.setPlainText(settings.persona())
         self.contextNoteEdit.setText(settings.context_note())
         self.contextBox.setValue(settings.context())
-        self._update_persona_count()
         self._refresh_chips()
         self.targetSwitch.setChecked(settings.reply_target())
         self._set_group(self.jev, settings.jev_provider(), settings.jev_model())
         self._set_group(self.draft, settings.draft_provider(), settings.draft_model())
         self.baseEdit.setText(settings.draft_base_url())
-        self.backupSwitch.setChecked(settings.auto_backup())
         self.thinkingSwitch.setChecked(settings.thinking())
         self.updateSwitch.setChecked(settings.check_update())
         self.memorySwitch.setChecked(settings.memory_enabled())
@@ -1096,8 +1114,7 @@ class Overlay:
                 group.modelBox.setFocus()
                 return
         try:
-            settings.save(persona_text=self.personaEdit.toPlainText().strip(),
-                          context_note_text=self.contextNoteEdit.text().strip(),
+            settings.save(context_note_text=self.contextNoteEdit.text().strip(),
                           context_n=self.contextBox.value(),
                           jev_provider_text=jev_provider,
                           jev_key_text=self.jev.keyEdit.text().strip() or None,
@@ -1107,7 +1124,6 @@ class Overlay:
                           draft_model_text=self.draft.modelBox.text().strip(),
                           draft_base_url_text=base,
                           reply_target_on=self.targetSwitch.isChecked(),
-                          auto_backup_on=self.backupSwitch.isChecked(),
                           thinking_on=self.thinkingSwitch.isChecked(),
                           check_update_on=self.updateSwitch.isChecked(),
                           memory_enabled_on=self.memorySwitch.isChecked(),
@@ -1143,7 +1159,7 @@ class Overlay:
         self._settings_feedback(T("已清空本地聊天存档（{count} 个会话）。").format(count=removed))
 
     def _open_archive(self):
-        """打开只读的「查看聊天存档」窗口；关掉再开会复用同一个窗口并刷新。"""
+        """打开「查看聊天存档」窗口；关掉再开会复用同一个窗口并刷新。"""
         try:
             from app.archivewin import ArchiveWindow
             from core.memory import MemoryStore
@@ -1152,7 +1168,7 @@ class Overlay:
             if win is None:
                 # 不要挂到悬浮窗下面：主窗是置顶的无边框窗，作为 parent 时子对话框
                 # 会在主窗最小化/恢复时被一起收起。独立顶层窗 + 置顶最稳。
-                win = ArchiveWindow(store)
+                win = ArchiveWindow(store, on_delete=self.on_delete_archive)
                 win.setWindowFlag(Qt.WindowStaysOnTopHint, True)
                 self._archiveWin = win
             else:
@@ -1391,6 +1407,24 @@ class Overlay:
     def current_chat(self):
         """界面上正在看的会话（不一定是微信当前开着的那个）。"""
         return self._shown
+
+    def forget_chat(self, title):
+        for mapping in (self.feeds, self.hers, self.targets):
+            mapping.pop(title, None)
+        if self._shown == title:
+            self.invalidate_replies()
+            self._switch_to(title)
+            self.set_status("已删除当前会话的本地存档", "success")
+
+    def leave_chat(self):
+        self._chat = ""
+        self.chatBox.blockSignals(True)
+        self.chatBox.setCurrentIndex(-1)
+        self.chatBox.blockSignals(False)
+        self.invalidate_replies()
+        self.set_busy(False)
+        self._switch_to("")
+        self.set_status("请打开聊天窗口，当前页面未采集", "idle")
 
     def set_chat(self, title):
         """微信切到了哪个会话：登记进下拉框并自动跟过去，不触发用户选择的回调。"""

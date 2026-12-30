@@ -57,6 +57,8 @@ def alternatives(ctx):
         return ('听你这么说我放心些了，先缓一缓','那你先歇一会儿','注意安全')
     if ctx['risk'] and re.search('走丢',ctx['turn']):
         return ('找了这么久，肯定很着急吧','现在有消息了吗','有线索吗')
+    if ctx['risk'] and re.search('没出门|没出去',text) and re.search('差点去|撞人|事故|车祸',ctx['turn']):
+        return ('还好你没去，听着都后怕','幸好没出门','注意安全')
     if ctx['risk']:
         return ('听着都后怕，你现在到安全的地方了吗','你现在还好吗','现在安全吗')
     if re.search(r'没我|没入选|没录取|落选|没进名单|不想听.*下次',ctx['turn']):

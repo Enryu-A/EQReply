@@ -15,7 +15,7 @@ hiddenimports = [
    "core.persona", "core.llm", "core.memory",
 ]
 datas, binaries = [], []
-# 设置页的公众号横幅已移除；README 仍保留 docs/wechat-mp.png，不再打进发布包。
+# EQReply 只打包运行时所需的资源。
 for pkg in (
     "rapidocr",              # RapidOCR 3.x：PP-OCRv6 .onnx 模型 + yaml 配置，不收就是启动即炸
     "omegaconf",             # rapidocr 3 的配置读取依赖

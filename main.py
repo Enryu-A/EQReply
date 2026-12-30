@@ -15,7 +15,7 @@ import time
 import traceback
 from collections import deque
 
-from app import settings, update, worker
+from app import settings, update, worker, chatapps
 from app.capture import find_chat_hwnd
 from app.fill import fill
 from app.autoscroll import scroll_chat_up
@@ -387,7 +387,7 @@ def analyze_bg(job):
         if settings.has_jev_key():
             threading.Thread(target=insight_bg, args=(job,memory), daemon=True).start()
         reply = fast.live(msgs, settings.persona(), deadline=job["deadline"],
-                              backup=settings.auto_backup(), stale=lambda: state["job"] is not job,
+                              stale=lambda: state["job"] is not job,
                               publish=lambda v: results.put((job, "preview", v)),
                               provider=settings.draft_provider(),
                               model=settings.draft_model(), base_url=settings.draft_base_url(),
@@ -510,6 +510,26 @@ def refresh_analysis():
     start_analyze(title, msgs)
 
 
+def delete_archive(title, count):
+    if not title:
+        raise RuntimeError("请先选择会话。")
+    if state.get("backfill") and state.get("chat") == title:
+        raise RuntimeError("请先结束该会话的历史补录，再删除存档。")
+    store = get_memory()
+    with store.write_lock:
+        if len(store.load(title)["messages"]) != count:
+            raise RuntimeError("消息条数有变化，请核对后重新删除。")
+        semantic_core.clear_cache(store, title)
+        if not store.clear(title):
+            raise RuntimeError("存档不存在或无法删除，请刷新后重试。")
+    if (state.get("job") or {}).get("title") == title:
+        state["job"] = None
+        ov.set_busy(False)
+    state.get("backfill_titles", set()).discard(title)
+    chats.pop(title, None)
+    ov.forget_chat(title)
+
+
 def clear_archive():
     """设置页「清空聊天存档」：删掉 data/archive 下的全部会话存档，并清掉内存里的历史。
     只影响本地记忆，不动微信、不发消息；返回删掉的会话文件数。"""
@@ -535,7 +555,7 @@ def start_backfill():
     期间不触发 Jev/起草，作废在跑的分析，避免把旧消息当成新消息去回复。"""
     if state.get("backfill"):
         return True
-    if not capture_on.is_set() or child is None:
+    if not state.get("chat") or not capture_on.is_set() or child is None:
         ov.set_status("先开启采集并打开聊天窗口，再开始补录历史", "warning")
         return False
     state["backfill"] = True
@@ -623,6 +643,15 @@ def drain():
         except queue.Empty:
             return
         kind = msg[0]
+        if kind == "nonchat" or (kind in ("chat", "lines", "backfill") and
+                                 not chatapps.is_chat(msg[1], state.get("app", "wechat"))):
+            state.update(chat="", area=None, job=None)
+            if state.get("backfill"):
+                stop_backfill()
+            ov.leave_chat()
+            continue
+        if kind in ("lines", "backfill") and msg[1] != state["chat"]:
+            continue
         if kind == "area":  # 只是窗口挪了位置，坐标跟着更新，别的什么都不用动
             state["area"] = msg[1]
             continue
@@ -929,12 +958,14 @@ if __name__ == "__main__":  # Windows 的 spawn 会让子进程重新执行本�
     ov = Overlay(on_fill=fill_reply, on_toggle_capture=on_toggle_capture,
                  on_target_change=on_target_change, on_toggle_debug=set_debug,
                  on_language_changed=on_language_changed, on_refresh=refresh_analysis,
-                 on_clear_archive=clear_archive, on_backfill_toggle=set_backfill,
+                 on_clear_archive=clear_archive, on_delete_archive=delete_archive, on_backfill_toggle=set_backfill,
                  result_of=lambda t: chats.get(t, {}).get("result"))
     # 启动时就把「已经攒够但还没摘要」的存档补上；不依赖微信窗口是否开着/是否有新消息。
     if settings.memory_enabled():
         try:
             for item in get_memory().list_chats():
+                if not chatapps.is_chat(item["chat"]):
+                    continue
                 try:
                     get_memory().repair(item["chat"])  # 旧存档：按相邻时间线补时间
                 except Exception:

@@ -41,7 +41,7 @@ MODEL_MIN_SIM = {
     "openai/text-embedding-3-small": 0.55,
     "openai/text-embedding-3-large": 0.55,
 }
-_QUERY_CACHE: dict[tuple[str, str], list[float]] = {}
+_QUERY_CACHE: dict[tuple[str, str, str], list[float]] = {}
 
 
 class SemanticError(Exception):
@@ -140,6 +140,19 @@ def _cache_path(store, chat: str) -> str:
                         hashlib.sha1(chat.encode("utf-8")).hexdigest()[:20] + ".json")
 
 
+def clear_cache(store, chat):
+    with store.write_lock:
+        path = _cache_path(store, chat)
+        for filename in (path, path + ".tmp"):
+            try:
+                os.remove(filename)
+            except FileNotFoundError:
+                pass
+        for key in list(_QUERY_CACHE):
+            if key[0] == chat:
+                _QUERY_CACHE.pop(key, None)
+
+
 def _load_cache(store, chat: str, model: str) -> dict:
     path = _cache_path(store, chat)
     try:
@@ -173,7 +186,7 @@ def _call_embedder(texts: list[str], *, model: str, provider: str,
     return embed_texts(texts, model=model, provider=provider, base_url=base_url, timeout=timeout)
 
 
-def _ensure_vectors(store, chat: str, msgs: list[dict], query: str | None, *,
+def _ensure_vectors(store, chat: str, msgs: list[dict], query: str | None, *, revision,
                     model: str, provider: str, base_url: str | None,
                     timeout: float, embed_fn=None) -> tuple[list[float] | None, dict[int, list[float]]]:
     """补齐消息/查询向量；返回 (query_vec, {message_id: vector})。"""
@@ -193,7 +206,7 @@ def _ensure_vectors(store, chat: str, msgs: list[dict], query: str | None, *,
             missing_texts.append(text[:1200])
 
     qnorm = _norm_text(query or "")
-    qkey = (model, qnorm)
+    qkey = (chat, model, qnorm)
     qvec = _QUERY_CACHE.get(qkey) if qnorm else None
     need_query = bool(qnorm) and qvec is None
     texts = ([qnorm[:1200]] if need_query else []) + missing_texts
@@ -203,17 +216,20 @@ def _ensure_vectors(store, chat: str, msgs: list[dict], query: str | None, *,
         if len(got) != len(texts):
             raise SemanticError("embedding 返回数量不对")
         off = 0
-        if need_query:
-            qvec = got[0]
-            _QUERY_CACHE[qkey] = qvec
-            if len(_QUERY_CACHE) > 64:
-                _QUERY_CACHE.pop(next(iter(_QUERY_CACHE)))
-            off = 1
-        for key, vec in zip(missing_keys, got[off:]):
-            vectors[key] = vec
-        cache["dim"] = len(got[0])
-        _save_cache(store, chat, {"model": model, "dim": cache["dim"], "vectors": vectors},
-                    set(key_of.values()))
+        with store.write_lock:
+            if revision != store.revisions.get(chat, 0):
+                return None, {}
+            if need_query:
+                qvec = got[0]
+                _QUERY_CACHE[qkey] = qvec
+                if len(_QUERY_CACHE) > 64:
+                    _QUERY_CACHE.pop(next(iter(_QUERY_CACHE)))
+                off = 1
+            for key, vec in zip(missing_keys, got[off:]):
+                vectors[key] = vec
+            cache["dim"] = len(got[0])
+            _save_cache(store, chat, {"model": model, "dim": cache["dim"], "vectors": vectors},
+                        set(key_of.values()))
     return qvec, {mid: vectors[k] for mid, k in key_of.items() if k in vectors}
 
 
@@ -235,6 +251,7 @@ def hybrid_retrieve(store, chat: str, query_texts, *, exclude_ids=(),
     if top_k <= 0:
         return []
     model = model or DEFAULT_EMBEDDING_MODEL
+    revision = store.revisions.get(chat, 0)
     data = store.load(chat)
     msgs = data.get("messages", [])
     exclude = {int(x) for x in (exclude_ids or []) if str(x).lstrip("-").isdigit()}
@@ -246,7 +263,7 @@ def hybrid_retrieve(store, chat: str, query_texts, *, exclude_ids=(),
     if len(re.sub(r"\s+", "", qnorm)) < MIN_QUERY_CHARS:
         return store.retrieve(chat, query_texts, exclude_ids=exclude, top_k=top_k)
     kw = store.keyword_scores(chat, query_texts, exclude_ids=exclude)
-    qvec, vectors = _ensure_vectors(store, chat, msgs, qnorm, model=model,
+    qvec, vectors = _ensure_vectors(store, chat, msgs, qnorm, revision=revision, model=model,
                                     provider=provider, base_url=base_url, timeout=timeout,
                                     embed_fn=embed_fn)
     if not qvec:
@@ -281,9 +298,10 @@ def warm_cache(store, chat: str, *, provider: str = "openrouter",
                timeout: float = 60.0, embed_fn=None) -> dict:
     """后台预热：把当前存档里缺失的消息向量一次补齐（不查 query）。失败抛 SemanticError。"""
     model = model or DEFAULT_EMBEDDING_MODEL
+    revision = store.revisions.get(chat, 0)
     msgs = store.load(chat).get("messages", [])
     before = len(_load_cache(store, chat, model).get("vectors") or {})
-    _ensure_vectors(store, chat, msgs, None, model=model, provider=provider,
+    _ensure_vectors(store, chat, msgs, None, revision=revision, model=model, provider=provider,
                     base_url=base_url, timeout=timeout, embed_fn=embed_fn)
     after = len(_load_cache(store, chat, model).get("vectors") or {})
     return {"embedded": max(0, after - before), "total": after}

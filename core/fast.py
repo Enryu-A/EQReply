@@ -3,7 +3,7 @@ from urllib.parse import urlsplit
 import time
 import json
 import re
-from . import draft, guard
+from . import draft, guard, tone
 from .persona import build_persona_block, build_draft_user, SAFETY_RULES
 
 BUDGET = 4.5
@@ -14,7 +14,7 @@ RULES = """
 high 高情商：贴合当下，接住具体细节、情绪和关系分寸。可以很短，不要说教、讨好或强行反问。
 medium 中情商：自然平实，直接回应事情，不特意安慰或接梗。
 low 低情商：明显生硬、敷衍或只顾字面，作为对照。不要辱骂、嘲讽伤害、威胁或泄露隐私。严重场景只降低热情，不淡化风险。
-先确定一个共同立场，再写三种语气。绝不能一条答应一条拒绝。邀约没有明确意愿时三条都只问时间地点或表示待定。低情商只减少共情。遇到险情先关心安全，禁止玩梗索要好处。不虚构经历和承诺。仅返回 JSON 对象 {"high":"回复原文","medium":"回复原文","low":"回复原文"}，不带标签、理由和解释。
+三档要有不同的表达方式，不能只换标点和语气词。少用客服腔、心理咨询腔和万能安慰。不要每句都问问题。先确定一个共同立场，再写三种语气。绝不能一条答应一条拒绝。邀约没有明确意愿时三条都只问时间地点或表示待定。低情商只减少共情。遇到险情先关心安全，禁止玩梗索要好处。不虚构经历和承诺。仅返回 JSON 对象 {"high":"回复原文","medium":"回复原文","low":"回复原文"}，不带标签、理由和解释。
 """
 
 
@@ -45,6 +45,7 @@ def finish(messages, target, raw='', keep=20):
     if not isinstance(data,dict):
         data = {}
     ctx = guard.context(messages,target,keep)
+    kind = tone.scene(messages,target,keep,ctx)
     suspects = draft._suspects(messages,keep)
     recent = draft._her_recent(messages)
     result = [None]*3
@@ -64,18 +65,23 @@ def finish(messages, target, raw='', keep=20):
         rejected = {i:'立场冲突' for i in range(3)}
     else:
         for i,text in enumerate(result):
-            issue = guard.reason(text,ctx) if text else ''
+            issue = (guard.reason(text,ctx) or tone.issue(text,kind,[s for s in result[:i] if s])) if text else ""
             if issue:
                 rejected[i] = issue
                 result[i] = None
     used = [x for x in result if x]
     local = [i for i,x in enumerate(result) if not x]
-    options = guard.alternatives(ctx) or local_options(messages,target)
+    options = tone.options(kind,ctx) if kind == "space" else guard.alternatives(ctx)
+    options = options or tone.options(kind,ctx) or local_options(messages,target)
     reserve = (('先顾好自己，你那边安全吗','你人现在怎么样','还好吗'),
                ('你现在身边有人陪着吗','现在情况怎么样','安全吗')) if ctx['risk'] else (
                ('我想先听听你的想法','怎么说','哦'),('你多说两句，我听着呢','明白了','行吧'))
+    if kind in ("listen", "space", "close", "thanks"):
+        reserve = (("好，听你的", "好的", "行吧"), ("知道啦", "明白了", "好"))
     for i in local:
         for choices in (options,*reserve):
+            if tone.issue(choices[i],kind,used):
+                continue
             result[i] = accept(choices[i])
             if result[i]:
                 break
@@ -100,28 +106,15 @@ def preview(messages, target, raw, keep):
         return result
 
 
-def live(messages, persona, *, deadline, backup, publish, stale, **options):
-    emitted = False
+def live(messages, persona, *, deadline, publish, stale, **options):
     def show(value):
-        nonlocal emitted
         if not stale() and time.monotonic() < deadline:
-            emitted = True
             publish(value)
     def cancelled():
         return stale() or time.monotonic() >= deadline + 3
     if stale() or time.monotonic() >= deadline:
         raise TimeoutError
-    try:
-        return generate(messages, persona, **options, timeout=7, on_preview=show, cancelled=cancelled)
-    except Exception as exc:
-        if (not backup or emitted or stale() or deadline-time.monotonic() < 1.5
-                or getattr(exc,'status',None) not in (500,502,503,504,529)
-                or options['provider'] != 'custom_openai'
-                or options['model'] != 'Qwen3.8-Flash-Next'
-                or urlsplit(options['base_url'] or '').hostname != 'developer.amd.com.cn'):
-            raise
-    options['model'] = 'Gemma-4-31B-IT'
-    return generate(messages, persona, **options, timeout=5, on_preview=show, cancelled=cancelled)
+    return generate(messages, persona, **options, timeout=7, on_preview=show, cancelled=cancelled)
 
 
 def generate(messages, persona, *, provider, model, base_url, keep, note, target, memory, timeout, on_preview=None, cancelled=None):
@@ -133,6 +126,8 @@ def generate(messages, persona, *, provider, model, base_url, keep, note, target
         # 群摘要与召回可能包含其他人的后续话题。
         memory = {"voice": memory.get("voice")} if memory else None
     system = build_persona_block(persona)+'\n'+SAFETY_RULES+RULES+guard.GUARD_PROMPT
+    ctx = guard.context(messages,target,keep)
+    system += "\n本轮语气参考：" + tone.HINTS[tone.scene(messages,target,keep,ctx)]
     user = build_draft_user(focused,context_note=note,keep=keep,reply_to=target,
                             suspects=draft._suspects(focused,keep),memory=memory)
     user = user.rsplit('生成要求：',1)[0]+'按 high、medium、low 各写一句，只输出 JSON 对象。'

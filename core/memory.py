@@ -12,6 +12,7 @@
 """
 from __future__ import annotations
 
+import threading
 import hashlib
 import json
 import os
@@ -187,6 +188,8 @@ class MemoryStore:
     """每个会话一个 JSON 存档。读写都在主进程；每次操作重新读文件，避免多线程状态不一致。"""
 
     def __init__(self, root: str, limit: int = DEFAULT_ARCHIVE_LIMIT):
+        self.write_lock = threading.RLock()
+        self.revisions = {}
         self.root = os.path.join(root, "archive")
         os.makedirs(self.root, exist_ok=True)
         self.limit = max(50, int(limit))
@@ -658,12 +661,13 @@ class MemoryStore:
     def clear(self, chat: str | None = None) -> int:
         """清空一个会话或全部会话的本地存档；返回删掉的会话文件数。"""
         if chat is not None:
-            path = self._path(chat)
-            try:
-                os.remove(path)
+            with self.write_lock:
+                try:
+                    os.remove(self._path(chat))
+                except OSError:
+                    return 0
+                self.revisions[chat] = self.revisions.get(chat, 0) + 1
                 return 1
-            except OSError:
-                return 0
         removed = 0
         try:
             names = os.listdir(self.root)
@@ -734,6 +738,7 @@ def ensure_summary(store: MemoryStore, chat: str, *, provider: str, model: str |
                    every: int = DEFAULT_SUMMARY_EVERY, timeout: float = 90,
                    max_chunks: int = 2) -> str:
     """攒够 every 条未摘要消息就增量更新摘要；一次最多跑 max_chunks 块，剩下的下次再说。"""
+    revision = store.revisions.get(chat, 0)
     summary = store.get_summary(chat)
     included = store.summarized_ids(chat)
     un = store.unsummarized(chat)
@@ -748,7 +753,10 @@ def ensure_summary(store: MemoryStore, chat: str, *, provider: str, model: str |
             break
         summary = new_summary
         included |= {int(m["id"]) for m in chunk}
-        store.set_summary(chat, summary, included_ids=included)
+        with store.write_lock:
+            if revision != store.revisions.get(chat, 0):
+                return ""
+            store.set_summary(chat, summary, included_ids=included)
         chunks += 1
         un = store.unsummarized(chat)
     return summary
@@ -822,6 +830,7 @@ def proofread_archive(store: MemoryStore, chat: str, *, provider: str,
         from jev_client import _api_key
         from llm import chat as llm_chat
         from providers import DRAFT_PROVIDERS, LLM_ENV
+    revision = store.revisions.get(chat, 0)
     data = store.load(chat)
     msgs = data.get("messages", [])
     todo = list(msgs) if force else [m for m in msgs if m.get("needs_proofread")]
@@ -908,9 +917,12 @@ def proofread_archive(store: MemoryStore, chat: str, *, provider: str,
     store._trim(data)
     _sort_messages(data["messages"])
     data["updated_at"] = now
-    store._write(chat, data)
-    if changed or deleted:
-        store.reset_summary(chat)
+    with store.write_lock:
+        if revision != store.revisions.get(chat, 0):
+            return {"checked": 0, "changed": 0, "deleted": 0, "examples": []}
+        store._write(chat, data)
+        if changed or deleted:
+            store.reset_summary(chat)
     return {"checked": checked, "changed": changed, "deleted": len(deleted),
             "examples": examples[:6]}
 

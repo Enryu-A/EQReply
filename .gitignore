@@ -42,3 +42,10 @@ config.json.*
 /preview-shots/
 
 /benchmark/reports/
+/embeddings/
+/eval_last.*
+/persona_current.*
+*.pfx
+*.p12
+*.zip
+*.bundle
