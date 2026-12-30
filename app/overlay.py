@@ -268,7 +268,8 @@ class _ReplyCard(_Surface):
 class Overlay:
     def __init__(self, on_fill, on_toggle_capture=None, on_target_change=None, result_of=None,
                  on_toggle_debug=None, on_language_changed=None, on_refresh=None,
-                 on_clear_archive=None, on_backfill_toggle=None, on_delete_archive=None, on_rebuild=None):
+                 on_clear_archive=None, on_backfill_toggle=None, on_delete_archive=None, on_rebuild=None,
+                 on_profiles=None):
         """result_of(会话名) → 那个会话上次的结果或 None；切着看别的会话时用它把旧结果放回来。
         on_target_change(会话名, 人名) → 用户在群里挑了回复对象。
         on_toggle_debug(开不开) → 开关调试视图那个独立窗口。
@@ -290,6 +291,7 @@ class Overlay:
         self.on_toggle_debug = on_toggle_debug
         self.on_language_changed = on_language_changed
         self.on_refresh = on_refresh
+        self.on_profiles = on_profiles
         self.on_clear_archive = on_clear_archive
         self.on_delete_archive = on_delete_archive
         self.on_rebuild = on_rebuild
@@ -473,6 +475,10 @@ class Overlay:
         bind(self.contextPill, "生成和判断时参考的最近消息条数，可在设置中调整。", "setToolTip")
         meta.addWidget(self.contextPill)
         meta.addStretch(1)
+        if self.on_profiles:
+            self.profileButton = bind(PushButton(""), "联系人画像")
+            self.profileButton.clicked.connect(self.on_profiles)
+            meta.addWidget(self.profileButton)
         body.addLayout(meta)
         chat_row = QHBoxLayout()
         chat_row.setSpacing(8)
@@ -504,7 +510,8 @@ class Overlay:
         self.targetBox = _FitCombo()
         bind(self.targetBox, "回复对象", "setAccessibleName")
         bind(self.targetBox, "三条候选都按这个人来写；不选就跟着最近说话的那位", "setToolTip")
-        self.targetBox.currentIndexChanged.connect(self._on_target_selected)
+        # 用户点选首项也算明确选择；自动显示最近成员不算。
+        self.targetBox.activated.connect(self._on_target_selected)
         target_row.addWidget(self.targetBox, 1)
         self.atCheck = bind(CheckBox(""), "加上 @昵称")
         self.atCheck.setChecked(True)

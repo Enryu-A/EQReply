@@ -22,6 +22,7 @@ from app.autoscroll import scroll_chat_up
 from app.overlay import Overlay
 from app.version import VERSION
 from core import fast, guard
+from core.contact_profiles import Profiles, scope as contact_scope
 from core.questions import JUDGE_QUESTIONS, build_state
 from core.jev_client import ask
 from core import memory as memory_core
@@ -91,6 +92,52 @@ def target_of(title):
     if chat["target"] in chat["senders"]:
         return chat["target"]
     return chat["senders"][0] if chat["senders"] else None
+
+
+def current_contact():
+    title = ov.current_chat()
+    app = state.get("app")
+    if not title or not app or title != state.get("chat") or not chatapps.is_chat(title, app):
+        return None
+    chat = chat_of(title)
+    return contact_scope(app, title, chat["senders"], chat["target"], settings.reply_target())
+
+
+def discard_profile_reply():
+    job = state.get("job")
+    if job and job.get("profile"):
+        state["job"] = None
+        ov.set_busy(False)
+        ov.invalidate_replies()
+
+
+def open_profiles():
+    from app.contactwin import ContactDialog
+
+    active = current_contact()
+    epoch = state.get("contact_epoch", 0)
+    profiles = Profiles(settings.data_dir())
+    try:
+        dialog = ContactDialog(profiles, active, ov.win)
+        try:
+            dialog.exec()
+        finally:
+            dialog.deleteLater()
+        if (state.get("job") or {}).get("profile_id") in dialog.changed:
+            discard_profile_reply()
+        if not dialog.chosen:
+            return
+        if not active or current_contact() != active or state.get("contact_epoch", 0) != epoch:
+            ov.set_status("会话或成员已切换，请重新确认画像", "warning")
+            return
+        fields = profiles.confirmed(active, dialog.chosen, expected=dialog.rows[dialog.chosen])
+        # 用户只授权发送确认时可见的内容，编辑器打开期间文件被改动则重新选择。
+        if not fields:
+            ov.set_status("画像已变化，请重新确认", "warning")
+            return
+        refresh_analysis(profile=(active, dialog.chosen, fields))
+    except (OSError, ValueError):
+        ov.set_status("无法读取本地画像，未使用画像", "warning")
 
 
 def fill_reply(text):
@@ -386,6 +433,8 @@ def analyze_bg(job):
             return
         if settings.has_jev_key():
             threading.Thread(target=insight_bg, args=(job,memory), daemon=True).start()
+        if job.get("profile"):
+            memory = dict(memory or {}, contact=job["profile"])
         reply = fast.live(msgs, settings.persona(), deadline=job["deadline"],
                               stale=lambda: state["job"] is not job,
                               publish=lambda v: results.put((job, "preview", v)),
@@ -434,7 +483,8 @@ def process_replies():
                 ov.set_status(value+"，已保留当前建议", "warning")
             continue
         value["answers"] = job["answers"]
-        chat_of(title)["result"] = value
+        # 昵称相同不代表身份相同，带画像的结果只展示一次，不按标题复用。
+        chat_of(title)["result"] = None if job.get("profile") else value
         late = bool(job.get("shown"))
         job["shown"] = value
         if title == ov.current_chat():
@@ -449,7 +499,8 @@ def process_replies():
         value = job.get("preview") or fast.finish(job["msgs"], job["target"], keep=job["keep"])
         value["answers"] = job["answers"]
         value["reason"] = job.get("error","模型仍在生成")
-        chat_of(title)["result"] = job["shown"] = value
+        job["shown"] = value
+        chat_of(title)["result"] = None if job.get("profile") else value
         if title == ov.current_chat():
             ov.show(value)
         else:
@@ -463,7 +514,7 @@ def check_update_bg():
         update_result.put(r)
 
 
-def start_analyze(title, msgs):
+def start_analyze(title, msgs, *, profile=None):
     if state.get("backfill"):
         return  # 补录历史期间不触发模型，避免把旧消息当新消息回复
     if not settings.has_llm_key():
@@ -482,6 +533,13 @@ def start_analyze(title, msgs):
         return
     job = dict(title=title, msgs=msgs, rev=chat_of(title)["rev"], target=target,
                keep=settings.context(), deadline=time.monotonic()+fast.BUDGET, answers={})
+    if profile:
+        owner, uid, fields = profile
+        if owner != current_contact() or owner.title != title or owner.member != (target or ""):
+            ov.set_status("回复对象已变化，请重新确认画像", "warning")
+            return
+        job.update(profile=fields, profile_id=uid)
+        chat_of(title)["result"] = None
     state["job"] = job
     ov.set_busy(True)
     def begin():
@@ -490,7 +548,7 @@ def start_analyze(title, msgs):
     ov.after(100,begin)
 
 
-def refresh_analysis():
+def refresh_analysis(*, profile=None):
     """主界面「刷新」：用当前会话记录重新生成回复建议，不发送任何消息。
     只认到对方最后一句为止（如果最新一条是自己刚回的，就把后面的自己消息裁掉，
     重新给那条对方消息生成回复）；只处理最新请求。"""
@@ -507,7 +565,7 @@ def refresh_analysis():
         ov.set_status("当前会话还没有对方的消息，等对方发消息后再试", "warning")
         return
     msgs = msgs[:last_her + 1]
-    start_analyze(title, msgs)
+    start_analyze(title, msgs, profile=profile)
 
 
 def start_rebuild(title, messages, done):
@@ -666,6 +724,8 @@ def set_backfill(on):
 
 def on_target_change(title, name):
     """用户挑了回复对象：记下来，这个会话里有对方的话就照新对象重跑一次。"""
+    state["contact_epoch"] = state.get("contact_epoch", 0) + 1
+    discard_profile_reply()
     chat = chat_of(title)
     chat["target"] = name
     chat["result"] = None
@@ -700,6 +760,8 @@ def drain():
             state["area"] = msg[1]
             continue
         if kind == "chat":  # 微信切了会话，界面跟过去（用户正浏览别的会话时也跟，微信是准的）
+            state["contact_epoch"] = state.get("contact_epoch", 0) + 1
+            discard_profile_reply()
             state["chat"] = msg[1]
             ov.set_chat(msg[1])
             continue
@@ -1002,6 +1064,7 @@ if __name__ == "__main__":  # Windows 的 spawn 会让子进程重新执行本�
     backfill_on = multiprocessing.Event()  # 置位=子进程改发整屏快照（历史补录模式）
     child = dbg = None
     ov = Overlay(on_fill=fill_reply, on_toggle_capture=on_toggle_capture,
+                 on_profiles=open_profiles,
                  on_target_change=on_target_change, on_toggle_debug=set_debug,
                  on_language_changed=on_language_changed, on_refresh=refresh_analysis,
                  on_clear_archive=clear_archive, on_delete_archive=delete_archive, on_rebuild=start_rebuild, on_backfill_toggle=set_backfill,
